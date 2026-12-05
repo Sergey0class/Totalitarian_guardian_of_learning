@@ -1,0 +1,13 @@
+# Таймер годовой проверки: ежедневно в 12:00 запускает
+# hranitel-year.service; Persistent=true — прогон не теряется при
+# выключенной машине (догоняется при включении).
+# Проверка расписания: systemctl list-timers hranitel-year*.
+[Unit]
+Description=Хранитель — годовая проверка раз в день
+
+[Timer]
+OnCalendar=*-*-* 12:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

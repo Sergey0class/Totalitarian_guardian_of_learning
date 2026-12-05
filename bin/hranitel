@@ -1,0 +1,1683 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""hranitel — главный инструмент системы.
+
+Команды:
+  hranitel init                 первый запуск: год, расписание, люфт, правила,
+                                архив, API
+  hranitel evening [дата]       отчёт дня + вердикт (сам вызывается в 23:30)
+  hranitel appeal [дата]        апелляция на проваленный день (П3, 2 на год;
+                                судит ИИ, может отказать)
+  hranitel rules [set КЛЮЧ ЗН]  правила года: показать / изменить (v1.5.0)
+  hranitel summary период       сводка периода (month|quarter|half|year)
+  hranitel year-check           проверка года (архив/снос)
+  hranitel doctor               самопроверка системы (окружение, службы)
+  hranitel vacation N           взять отпуск на N дней (из начисленных)
+  hranitel schedule W R         сменить расписание (после 7 раб. дней по графику)
+  hranitel api [list|test|ping|add]  каскад ИИ-судьи: показать/проверить/
+                                одноразово пингануть/добавить API (v1.4.0)
+  hranitel status [--json]      состояние: XP, отпуск, строгий режим, календарь
+  hranitel app [list|approve|deny|reset] КЛАСС
+                                приложения: метки «Это полезное
+                                приложение?» (v1.12.0)
+  hranitel ui [--host H] [--port P] [--no-open]
+                                запустить Web UI / API сервер (порт 8788)
+  hranitel telemetry [status|export|path]
+                                журнал боевой работы (v1.8.0-r6): сводка /
+                                выгрузка для баг-репорта / где лежит
+  hranitel стенд [нотации|вердикт|апелляция|звуки]
+                                тестовые стенды (v1.14.4): боевой код по
+                                твоим API, данные эмулируются в песочнице
+                                ~/.hranitel-stands/
+  hranitel tts-test [текст]     проверка озвучки нотаций Pocket TTS
+                                (v1.14.6; служба hranitel-tts)
+
+v1.2: банов нет. init спрашивает дату старта (можно в будущем —
+отложенный старт), расписание (W рабочих + R выходных в цикле) и люфт
+(свободный ввод, максимум 60 минут).
+v1.3.0 (WSL): init работает и внутри WSL 2 — диски Windows уже
+смонтированы в /mnt/c и /mnt/d, выбирать и монтировать нечего:
+просто указываем, на каком диске будет каталог архива. Файлы
+Windows снос не затрагивает вообще (удаляется дистрибутив).
+v1.4.0 (каскад API): ИИ-судья пробует несколько API по порядку —
+«живой» (последний удачный) первым, glm-очереди обрабатываются
+ретраями с паузой; если молчит весь каскад — явное «НЕ ОТПРАВЛЕН».
+hranitel api add … добавляет новую точку и сразу её пингует;
+hranitel api test проверяет все точки каскада.
+v1.8.0-r6 (телеметрия): вердикты, исходы каскада API и заметные
+события дня пишутся в локальный журнал
+/var/lib/hranitel/telemetry/events.jsonl — при сборке нового патча
+по нему видно, что шло не так в бою. Никуда не отправляется;
+hranitel telemetry export — выгрузка файлом для баг-репорта.
+"""
+# ==================================================================
+# РОЛЬ И МОДЕЛЬ ДОСТУПА (к справке выше):
+#   Главный CLI системы. Логика распределена: вечерний догон дней и
+#   проверки doctor живут здесь; остальное — вызовы python-ядра
+#   (модули /opt/hranitel/core: report, judge, punish, appeal, rules,
+#   init_year, telemetry), команды демону Пульса через его unix-сокет
+#   (_pulse_ask), отдельные процессы year.py/summary.py и запуск
+#   сервера Web UI (ui_server.run_server, по умолчанию 127.0.0.1:8788).
+#   SUDO-модель: пишущие команды (init, vacation, schedule, appeal,
+#   api add, rules set) сами требуют root (os.geteuid) — их запускают
+#   через sudo; читающие (status, app, api list/test/ping, summary,
+#   doctor, telemetry) работают от ученика: закрытые root:root файлы
+#   ему отдаёт демон Пульса по сокету. HRANITEL_EMULATION=1 снимает
+#   root-проверки (эмуляция), HRANITEL_TEST_NOW подменяет «сейчас».
+#   Ядро подключается через HRANITEL_CORE_DIR (по умолчанию
+#   /opt/hranitel/core); sys.path.insert повторяется в каждом cmd_* —
+#   модули ядра импортируются лениво, после смены окружения.
+#   Диспетчер команд — main() в конце файла; без аргумента — status.
+# ==================================================================
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+
+# ядро системы; переменная не задана — боевая установка /opt/hranitel
+sys.path.insert(0, os.environ.get("HRANITEL_CORE_DIR", "/opt/hranitel/core"))
+from common import (day_str, JOURNAL_DIR, load_conf, load_json,
+                    STATE_PATH, LOSS_BUDGET_MAX_MIN,
+                    SCHEDULE_WORK_DEFAULT, SCHEDULE_REST_DEFAULT,
+                    SCHEDULE_CHANGE_COOLDOWN_WORK_DAYS,
+                    VACATION_ACCRUE_EVERY_WORK_DAYS, VACATION_ACCRUE_DAYS)
+
+MAIN_USER = None
+
+
+def _now():
+    """Сейчас: боевые часы; HRANITEL_TEST_NOW подменяет их в эмуляции."""
+    fake = os.environ.get("HRANITEL_TEST_NOW")
+    if fake:
+        return datetime.fromisoformat(fake)
+    return datetime.now(timezone.utc)
+
+
+def main_user():
+    global MAIN_USER
+    if MAIN_USER:
+        return MAIN_USER
+    conf = load_conf()
+    if conf.get("user"):
+        MAIN_USER = conf["user"]
+        return MAIN_USER
+    # конфиг ещё не создан (до init) — эвристика: первый НЕслужебный
+    # каталог в /home (служебные: учётка hranitel, lost+found)
+    out = subprocess.run(["ls", "/home"], capture_output=True, text=True)
+    users = [u for u in out.stdout.split()
+             if u not in ("hranitel", "lost+found")]
+    MAIN_USER = users[0] if users else os.environ.get("USER", "user")
+    return MAIN_USER
+
+
+def new_state(year_start, w, r, budget):
+    # v1.7.0 (ревью 3): стартовые полоски XP — из «Правил года»
+    # (xp_norm_start/xp_skip_start), не из констант common.py
+    import rules as _rules
+    _ru = _rules.rules()
+    return {
+        "year_start": str(year_start),
+        "cycle_anchor": str(year_start),
+        # v1.7.0 (баг №9 ревью 3): журнал якорей — первая запись. Тип
+        # ПРОЖИТЫХ дней считается по якорю, действовавшему В ТОТ ДЕНЬ:
+        # отпуск и смена графика задним числом его не переписывают.
+        "anchor_log": [{"from": str(year_start),
+                        "anchor": str(year_start),
+                        "schedule": {"work_days": w, "rest_days": r}}],
+        "schedule": {"work_days": w, "rest_days": r},
+        "loss_budget_minutes": budget,
+        "xp_norm": _ru["xp_norm_start"],
+        "xp_skip": _ru["xp_skip_start"],
+        "skips_year": 0,
+        "fails_year": 0,
+        "worked_days_total": 0,
+        "work_days_on_schedule": 0,
+        "vacation_balance": 0,
+        "vacation_days_taken": 0,
+        "strict_work_days_left": w,      # первый цикл года — строгий
+        "penalty_work_days_left": 0,
+        "penalty_active_date": None,
+        "appeals_used": 0,               # v1.5.0: апелляции (П3)
+        "appeals_log": [],
+    }
+
+
+def ask_rules(conf):
+    """Шаг init «Правила года» (v1.5.0): показать таблицу значений.
+
+    Просьба владельца: «вынесем на начало года все хардкор значения».
+    Enter = принять как есть (заводские или уже записанные в конфиг);
+    иначе — номера параметров через пробел, каждый спросим отдельно.
+    Изменить позже: sudo hranitel rules set КЛЮЧ ЗНАЧЕНИЕ.
+    """
+    import rules as rules_mod
+    print("\n4) Правила года — все числа системы в одном месте.")
+    print("   Значения по умолчанию = поведение, проверенное эмуляцией;")
+    print("   менять стоит только осознанно.")
+    items = rules_mod.SPEC
+    for i, (key, default, lo, hi, label) in enumerate(items, 1):
+        cur = conf.get(key, "")
+        shown = cur if cur != "" else str(default)
+        rng = f" ({lo}…{hi})" if lo != "" else ""
+        print(f"   {i:2d}) {key} = {shown}{rng}  — {label}")
+    r = input("\n   Принять всё? Enter = да. Для правки введи номера "
+              "через пробел: ").strip()
+    if not r:
+        return
+    for part in r.replace(",", " ").split():
+        if not part.isdigit() or not (1 <= int(part) <= len(items)):
+            continue
+        key, default, lo, hi, label = items[int(part) - 1]
+        rng = f" ({lo}…{hi})" if lo != "" else ""
+        while True:
+            v = input(f"   {key} = {conf.get(key, default)}{rng} — {label}."
+                      f"\n     новое значение (Enter = пропустить): ").strip()
+            if not v:
+                break
+            ok, val, err = rules_mod.validate(key, v)
+            if ok:
+                conf[key] = str(val)
+                print(f"     принято: {key} = {val}")
+                break
+            print(f"     {err}")
+
+
+def cmd_init():
+    """Мастер первого запуска: год, расписание, люфт, архив, API."""
+    # v1.2.4: init монтирует Windows-раздел и пишет /etc/fstab —
+    # без root это молча не работает; говорим громко сразу.
+    # v1.3.0 (WSL): монтирования нет, но конфиг пишется в /etc/… —
+    # root всё равно нужен.
+    if os.geteuid() != 0 and os.environ.get("HRANITEL_EMULATION") != "1":
+        print("Запусти от root: sudo hranitel init")
+        print("(конфиг пишется в /etc/hranitel; на железе — ещё "
+              "монтирование Windows-раздела и /etc/fstab)")
+        return 1
+    print("=" * 60)
+    print("  ХРАНИТЕЛЬ ОБОЛОЧКИ — первый запуск (v1.14.8, WSL/железо)")
+    print("=" * 60)
+    state = load_json(STATE_PATH)
+    if state.get("year_start"):
+        print("Год уже начат:", state["year_start"])
+        return 0
+
+    # v1.8.0-ревью: «сегодня» — в МЕСТНОМ поясе дня (после полуночи
+    # по Москве UTC-дата ещё вчерашняя — год стартовал бы в прошлом).
+    today = datetime.strptime(day_str(), "%Y-%m-%d").date()
+
+    # 1) дата старта: сегодня или позже (отложенный старт)
+    print(f"\n1) Начинаем учебный год сегодня, {today}?")
+    print("   Enter = сегодня. Можно ввести дату ГГГГ-ММ-ДД В БУДУЩЕМ —")
+    print("   до неё система ждёт и дни не судятся.")
+    while True:
+        r = input("   Дата старта: ").strip()
+        if not r:
+            year_start = today
+            break
+        try:
+            year_start = datetime.strptime(r, "%Y-%m-%d").date()
+            if year_start < today:
+                print("   Дата в прошлом не допускается.")
+                continue
+            break
+        except ValueError:
+            print("   Неверный формат, попробуй ещё раз.")
+
+    # 2) расписание: W рабочих + R выходных
+    print("\n2) Расписание цикла: рабочие дни + выходные дни.")
+    print(f"   По умолчанию {SCHEDULE_WORK_DEFAULT}+"
+          f"{SCHEDULE_REST_DEFAULT} (4 рабочих, 1 выходной).")
+    while True:
+        r = input(f"   Рабочих дней в цикле [{SCHEDULE_WORK_DEFAULT}]: ").strip() \
+            or str(SCHEDULE_WORK_DEFAULT)
+        try:
+            w = int(r)
+            if 1 <= w <= 14:
+                break
+        except ValueError:
+            pass
+        print("   Нужно число от 1 до 14.")
+    while True:
+        r = input(f"   Выходных дней в цикле [{SCHEDULE_REST_DEFAULT}]: ").strip() \
+            or str(SCHEDULE_REST_DEFAULT)
+        try:
+            rest = int(r)
+            if 0 <= rest <= 14:
+                break
+        except ValueError:
+            pass
+        print("   Нужно число от 0 до 14.")
+    print(f"   Принято: цикл {w}+{rest}. Первый цикл года — строгий:")
+    print(f"   {w} рабочих дней без единого пропуска, иначе ОС удаляется.")
+
+    # 3) люфт (бюджет потерь): свободный ввод, максимум 60 минут
+    print(f"\n3) Бюджет потерь (люфт) на день, минут. Максимум {LOSS_BUDGET_MAX_MIN}.")
+    while True:
+        r = input("   Enter = 30: ").strip() or "30"
+        try:
+            budget = int(r)
+            if 1 <= budget <= LOSS_BUDGET_MAX_MIN:
+                break
+        except ValueError:
+            pass
+        print(f"   Нужно число от 1 до {LOSS_BUDGET_MAX_MIN}.")
+
+    # v1.5.0: 4) правила года — все значения системы перед стартом
+    conf = load_conf()          # конфиг: правила + каскад API в одном файле
+    conf_before = dict(conf)    # v1.8.0: снимок — разница уйдёт в init_year
+    ask_rules(conf)
+
+    # 5) архив
+    sys.path.insert(0, os.environ.get("HRANITEL_CORE_DIR",
+                                      "/opt/hranitel/core"))
+    import wsl as wsl_mod
+    if wsl_mod.is_wsl():
+        # v1.3.0 (WSL): диски Windows уже смонтированы WSL в /mnt/c,
+        # /mnt/d — ничего размечать/монтировать не нужно. Выбираем
+        # диск под архив (обычно D:); снос дистрибутива файлы Windows
+        # не затрагивает вообще.
+        print("\n5) Куда в конце года писать архив (диск Windows)?")
+        drives = wsl_mod.windows_drives()
+        if not drives:
+            print("   Диски Windows не найдены в /mnt/ — проверь, "
+                  "что WSL видит диски, и повтори hranitel init.")
+            r = input("   Путь архива [/mnt/d/Учёба/Год-1]: ").strip() \
+                or "/mnt/d/Учёба/Год-1"
+        else:
+            for i, d in enumerate(drives, 1):
+                print(f"     {i}) {d}  (диск {wsl_mod.drive_letter(d)})")
+            print("     Совет: архив — на диск D:, если он есть: "
+                  "данные разнесены по разным томам Windows.")
+            while True:
+                r = input("     Номер диска [1]: ").strip() or "1"
+                if r.isdigit() and 1 <= int(r) <= len(drives):
+                    break
+                print(f"     Нужно число от 1 до {len(drives)}.")
+            base = drives[int(r) - 1]
+            default_arch = f"{base}/Учёба/Год-1"
+            r = input(f"   Путь архива [{default_arch}]: ").strip() \
+                or default_arch
+        print("   Снос дистрибутива (финал) файлы Windows НЕ трогает — "
+              "архив на /mnt/… остаётся живым.")
+    else:
+        # v1.8.0: монтирование NTFS делает install.sh автоматически
+        # (/mnt/windows/<метка>); здесь только выбор пути архива
+        print("\n5) Куда в конце года писать архив (раздел Windows)?")
+        base_mount = "/mnt/windows"
+        if os.path.isdir(base_mount):
+            labels = [d for d in os.listdir(base_mount)
+                      if os.path.isdir(os.path.join(base_mount, d))]
+            if labels:
+                print("   Автосмонтированные разделы Windows:")
+                for i, d in enumerate(labels, 1):
+                    print(f"     {i}) {base_mount}/{d}")
+                default_arch = f"{base_mount}/{labels[-1]}/Учёба/Год-1"
+            else:
+                default_arch = f"{base_mount}/Учёба/Год-1"
+        else:
+            print("   /mnt/windows не найден — разделы Windows не")
+            print("   смонтированы (install.sh делает это автоматически).")
+            default_arch = "/mnt/windows/Учёба/Год-1"
+        r = input(f"   Путь архива [{default_arch}]: ").strip() or default_arch
+
+    # 6) ИИ-судья — каскад API. v1.14.3 (баг №3): в сборке НЕТ вшитых
+    # ключей — конфиг из примера идёт с ПУСТЫМИ полями, и мастер честно
+    # просит их вписать. Точки с адресами показываем (их можно дополнить).
+    print("\n6) ИИ-судья — каскад API (ключи не вшиты: впиши свои).")
+    from common import api_cascade as _cascade
+    cascade = _cascade(conf)
+    usable = [p for p in cascade if p.get("key")]
+    if usable:
+        print("   Ключи уже заданы (конфиг):")
+        for p in usable:
+            print(f"     {p['n']}) {p['base']} — "
+                  f"{', '.join(p['models'][:4])}"
+                  + (f" (+{len(p['models']) - 4}…)" if len(p["models"]) > 4
+                     else ""))
+        print("   Enter = оставить как есть. Могу ДОБАВИТЬ ещё точку "
+              "(она станет последней в каскаде).")
+        if input("   Добавить ещё API? [нет]: ").strip().lower() in ("д", "да", "y", "yes"):
+            api_base = input("   Адрес API: ").strip()
+            api_key = input("   Ключ API: ").strip()
+            models = input("   Модели через запятую: ").strip()
+            if api_base and models:
+                n = max(p["n"] for p in cascade) + 1
+                conf[f"api{n}_base"] = api_base
+                conf[f"api{n}_key"] = api_key
+                conf[f"api{n}_models"] = models
+                print(f"   Добавлена точка {n} (проверка: hranitel api test)")
+    else:
+        # v1.14.3: показываем существующие БЕСКЛЮЧЕВЫЕ точки как базу,
+        # а не «уже настроено» — заглушки больше не делают вид
+        if cascade:
+            print("   В конфиге есть точки, но БЕЗ ключей:")
+            for p in cascade:
+                print(f"     {p['n']}) {p['base']} — впиши api{p['n']}_key")
+            print("   Могу вписать ключи сейчас: введи их — перезапишу.")
+        else:
+            print("   Каскад пуст — введи первую точку API.")
+        try:
+            api_base = input("   Адрес API [Enter = z.ai glm-флэш]: ").strip() \
+                or "https://api.z.ai/api/paas/v4"
+            api_key = input("   Ключ API: ").strip()
+            model = input("   Модель [glm-4.5-flash]: ").strip() \
+                or "glm-4.5-flash"
+        except EOFError:
+            api_base = api_key = model = ""
+        if api_base and model:
+            if cascade and api_key:
+                # ключ к первой бесключевой точке с тем же адресом
+                same = [p for p in cascade if p["base"].rstrip("/")
+                        == api_base.rstrip("/")]
+                if same:
+                    conf[f"api{same[0]['n']}_key"] = api_key
+                    print(f"   Ключ вписан в точку {same[0]['n']}")
+                else:
+                    n = max(p["n"] for p in cascade) + 1
+                    conf[f"api{n}_base"] = api_base
+                    conf[f"api{n}_key"] = api_key
+                    conf[f"api{n}_models"] = model
+            elif not cascade:
+                conf["api1_base"] = api_base
+                conf["api1_key"] = api_key
+                conf["api1_models"] = model
+            if not api_key:
+                print("   БЕЗ КЛЮЧА: судья до ключа работает локально "
+                      "по числам. Ключ можно вписать позже: Web UI → "
+                      "Настройки → API.")
+
+    # v1.8.0: единый путь инициализации с Web UI (core/init_year.py) —
+    # одна схема state.json и одни и те же записи конфига. В дополнения
+    # уходят только ИЗМЕНЁННОЕ (правки мастера + новые точки API):
+    # остальное init_year сам перечитает с диска
+    sys.path.insert(0, os.environ.get("HRANITEL_CORE_DIR",
+                                      "/opt/hranitel/core"))
+    import init_year as init_year_mod
+    conf_updates = {k: v for k, v in conf.items()
+                    if conf_before.get(k) != v}
+    ok_init, st, err_init = init_year_mod.init_year(
+        year_start, w, rest, budget,
+        archive_dir=r, user=main_user(),
+        conf_updates=conf_updates)
+    if not ok_init:
+        print(f"\nОШИБКА инициализации: {err_init}")
+        return 1
+
+    print("\nГотово. Первая сессия:")
+    print("  1. Открой Яндекс Браузер и настрой расширения (см. инструкцию).")
+    print("  2. В терминале: pulse start — день начался.")
+    print("  3. Кнопки: pulse panel. Статус: pulse. Год: hranitel status.")
+    print(f"\nОтпуск: каждые {VACATION_ACCRUE_EVERY_WORK_DAYS} отработанных дней "
+          f"по +{VACATION_ACCRUE_DAYS} дня; hranitel vacation N — взять.")
+    print(f"Смена графика: hranitel schedule W R — не раньше чем через "
+          f"{SCHEDULE_CHANGE_COOLDOWN_WORK_DAYS} рабочих дней по текущему графику.")
+    return 0
+
+
+def cmd_vacation():
+    """Взять отпуск на N дней (из начисленных, начиная с завтра)."""
+    sys.path.insert(0, os.environ.get("HRANITEL_CORE_DIR",
+                                      "/opt/hranitel/core"))
+    if os.geteuid() != 0 and os.environ.get("HRANITEL_EMULATION") != "1":
+        print("Только: sudo hranitel vacation N")
+        return 1
+    if len(sys.argv) < 3 or not sys.argv[2].isdigit():
+        print("Использование: hranitel vacation ЧИСЛО_ДНЕЙ")
+        return 1
+    import punish
+    r = punish.take_vacation(int(sys.argv[2]), _now())
+    if r.get("ok"):
+        print(f"Отпуск на {r['days']} дн.: {r['from']} … {r['until']}.")
+        print(f"Осталось дней отпуска: {r['balance_left']}.")
+        print(f"Календарь сдвинут вперёд на {r['days']} дн.; якорь цикла: "
+              f"{r['anchor_shifted_to']}; начало года: "
+              f"{r['year_start_shifted_to']}.")
+        print("Все состояния заморожены; первый рабочий цикл после "
+              "выхода — строгий.")
+    else:
+        print(r.get("error", "Ошибка"))
+        return 1
+    return 0
+
+
+def cmd_schedule():
+    """Сменить расписание (кулдаун 7 рабочих дней по текущему графику)."""
+    sys.path.insert(0, os.environ.get("HRANITEL_CORE_DIR",
+                                      "/opt/hranitel/core"))
+    if os.geteuid() != 0 and os.environ.get("HRANITEL_EMULATION") != "1":
+        print("Только: sudo hranitel schedule W R")
+        return 1
+    if len(sys.argv) < 4:
+        print("Использование: hranitel schedule РАБОЧИХ ВЫХОДНЫХ (например 5 2)")
+        return 1
+    import punish
+    r = punish.change_schedule(sys.argv[2], sys.argv[3], _now())
+    if r.get("ok"):
+        w, rest = r["schedule"]["work_days"], r["schedule"]["rest_days"]
+        print(f"Расписание сменено на {w}+{rest} с {r['from']} "
+              "(новый цикл с рабочего №1).")
+        print("Кулдаун следующей смены: 7 рабочих дней по новому графику.")
+    else:
+        print(r.get("error", "Ошибка"))
+        return 1
+    return 0
+
+
+def cmd_evening(date_s=None):
+    """Отчёт + вердикт. Без даты — сегодня (и догоняет пропущенные).
+
+    День ещё открыт (работа/перерыв) — вечер откладывается: отчёт
+    получится неполным, дождёмся закрытия (кнопка или полночь).
+
+    v1.2.2 (баг №3 ревью): догоняются ВСЕ необработанные дни от начала
+    года, а не только вчера. systemd-таймер с Persistent=true при
+    многодневном простое машины срабатывает ОДИН раз — раньше все дни,
+    кроме вчера, оставались никогда не судимыми (наказания пропусков
+    терялись). Теперь: перебираем все даты без {дата}.verdict.json;
+    отчёт, если его нет, строится; вердикт выносится обязательно
+    (идемпотентность наказаний — punish_applied в состоянии). Отчёт БЕЗ
+    вердикта больше не считается «обработанным днём» (старое условие
+    смотрело только на {дата}.json — это была вторая половина бага).
+    """
+    sys.path.insert(0, os.environ.get("HRANITEL_CORE_DIR",
+                                      "/opt/hranitel/core"))
+    # v1.2.1 (баг №2): журнал и база страниц разрешаются сами — от ДОМА
+    # УЧЕНИКА через common.student_home() (конфиг user=). Раньше здесь
+    # выставлялась HRANITEL_JOURNAL_DIR ПОСЛЕ импорта common — слишком
+    # поздно: пути уже были заморожены от ~ процесса-службы (root).
+    import report
+    import judge
+    from daylog import replay_day
+    from common import today_utc_date
+    date_s = date_s or day_str()
+    # v1.8.0-ревью: вечер за будущую дату судил несуществующий день
+    # как SKIP (списание XP, в строгом цикле — снос).
+    if os.environ.get("HRANITEL_EMULATION") != "1" and date_s > day_str():
+        print(f"Дата {date_s} в будущем — вечер не судится.")
+        return 1
+    live = replay_day(date_s)                 # состояние без доп-закрытия
+    if date_s == day_str() and live["state"] in ("work", "break"):
+        print("День ещё идёт — вечер отложен до закрытия.")
+        return 0
+    # ---- догон всех необработанных дней (v1.2.2, баг №3) ------------
+    state = load_json(STATE_PATH)
+    year_start = state.get("year_start") or "9999-12-31"
+    try:
+        ys_date = datetime.strptime(year_start, "%Y-%m-%d").date()
+    except ValueError:
+        ys_date = today_utc_date()
+    today = today_utc_date()
+    yesterday = today - timedelta(days=1)
+    caught_days = []
+    # v1.7.0 (ревью 3): граница догона — из правил года (year_days до 400)
+    # плюс 90 дней запаса на сдвиги отпусков; дедлайн цикла — страховка
+    try:
+        import rules as _rules
+        _back = int(_rules.rules()["year_days"]) + 90
+    except Exception:
+        _back = 490
+    d = max(ys_date, yesterday - timedelta(days=_back))
+    while d < today:
+        ds = d.strftime("%Y-%m-%d")
+        if d < ys_date:
+            d += timedelta(days=1)
+            continue
+        vpath = os.path.join(JOURNAL_DIR, f"{ds}.verdict.json")
+        jpath = os.path.join(JOURNAL_DIR, f"{ds}.json")
+        # v1.8.0-ревью: подложенный учеником вердикт не считается
+        # судьёй — проверяем доверие к файлу, а не сам факт наличия.
+        if not judge.has_verdict(ds):
+            # вердикта нет: построить отчёт (если его тоже нет) и судить
+            try:
+                if not os.path.exists(jpath):
+                    report.build(ds)
+                judge.judge(ds)
+                caught_days.append(ds)
+            except Exception as e:
+                print(f"Догон {ds} не удался:", e)
+        d += timedelta(days=1)
+    if caught_days:
+        print(f"Догнано необработанных дней: {len(caught_days)} "
+              f"({caught_days[0]} … {caught_days[-1]})")
+    # ---- сегодняшний/указанный день ----------------------------------
+    report.build(date_s)
+    r = judge.judge(date_s)
+    # догнать разборы дней, когда ИИ был недоступен
+    try:
+        caught = judge.catch_up_analyses()
+        if caught:
+            print(f"Догнано разборов: {caught}")
+    except Exception as e:
+        print("Догон разборов не удался:", e)
+    if r:
+        print(f"{date_s}: {r['verdict']} — {r['reason']}")
+        p = r.get("punishment") or {}
+        if p.get("actions"):
+            for a in p["actions"]:
+                print(f"   - {a}")
+        if r.get("verdict") == "FAIL":
+            print("   Есть уважительная причина? Апелляция: "
+                  "sudo hranitel appeal")
+        if p.get("wipe_hold"):
+            print("   ФИНАЛ ОТЛОЖЕН: XP на нуле, окно апелляции открыто до "
+                  f"{p['wipe_hold'].get('expires', '')[:16]} — "
+                  "sudo hranitel appeal")
+        wipe = r.get("wipe")
+        if wipe:
+            mode = wipe.get("mode", "wipe")
+            if wipe.get("cancelled"):
+                print("   ФИНАЛ ОТМЕНЁН (снос не выполнен):",
+                      wipe.get("reason"))
+            elif mode == "restriction":
+                print("   СИСТЕМА ЗАБЛОКИРОВАНА (обратимый режим "
+                      "ограничений):", wipe.get("reason"))
+            else:
+                print("   ОС УДАЛЕНА:", wipe.get("reason"))
+    # v1.5.0 (П3): досмотреть зависшие апелляции и отложенный финал
+    try:
+        import appeal as appeal_mod
+        pending = appeal_mod.retry_pending()
+        for a in pending or []:
+            if a.get("status") == "accept":
+                print(f"   АПЕЛЛЯЦИЯ {a.get('date')}: ПРОЩЕНО — "
+                      f"{a.get('reason', '')}")
+            elif a.get("status") == "reject":
+                print(f"   АПЕЛЛЯЦИЯ {a.get('date')}: ОТКЛОНЕНО — "
+                      f"{a.get('reason', '')}")
+    except Exception as e:
+        print("Догон апелляций не удался:", e)
+    try:
+        import punish as punish_mod
+        hold = punish_mod.wipe_hold_check()
+        if hold and hold.get("wiped"):
+            print("   Отложенный финал исполнен: окно апелляции закрылось "
+                  "без амнистии.")
+    except Exception as e:
+        print("Проверка отложенного финала не удалась:", e)
+    # v1.8.0-r6: телеметрия — итог вечера одним событием: сколько
+    # догнано, чем кончился день (вердикт пишется и отдельной строкой
+    # судьёй — это именно сводка прогона)
+    try:
+        import telemetry
+        telemetry.record("evening_done", date=date_s,
+                        caught=len(caught_days),
+                        verdict=(r or {}).get("verdict"))
+    except Exception:
+        pass
+    return 0
+
+
+def _pulse_status():
+    """Статус Пульса через его сокет (10 с). None — демон недоступен.
+    v1.13.0 (P3 могильщика Р3): был дублем _pulse_ask один в один."""
+    return _pulse_ask({"cmd": "status"})
+
+
+def _pulse_ask(msg, timeout=10):
+    """Команда Пульсу через сокет; None — демон недоступен."""
+    import json as _json
+    import socket as _socket
+    from common import SOCKET_PATH
+    s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(SOCKET_PATH)
+        s.sendall((_json.dumps(msg) + "\n").encode())
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        return _json.loads(buf.decode())
+    except (OSError, ValueError):
+        return None
+    finally:
+        s.close()
+
+
+def cmd_app():
+    """v1.12.0: приложения — метки «Это полезное приложение?».
+
+      hranitel app                  список меток + фокус + статистика дня
+      hranitel app approve КЛАСС    одобрить класс (фокус = работа)
+      hranitel app deny КЛАСС       пометить неполезным (фокус = списание)
+      hranitel app reset КЛАСС      снять метку — плашка спросит снова
+
+    v1.13.0: метки бывают точные «КЛАСС@exe» (ставит плашка — доверие
+    конкретному бинарнику) и вайлдкарды «КЛАСС» (эти команды — весь
+    класс целиком). Точную метку можно задать явно:
+      hranitel app approve КЛАСС@exe
+    """
+    # подкоманда — argv[2]; без неё (и с «list») — сводка меток и фокуса
+    args = sys.argv[2:]
+    if not args or args[0] in ("list", ""):
+        r = _pulse_ask({"cmd": "app_list"})
+        # None — демон молчит; ok=False с error — демон ответил отказом
+        if r is None or r.get("ok") is False and "error" in r:
+            print("Пульс не отвечает (служба не запущена?). "
+                  "Проверка:  systemctl status hranitel-pulse")
+            return 1
+        print(f"Одобрены ({len(r.get('approved', []))}): "
+              f"{', '.join(r['approved']) or '—'}")
+        print(f"Неодобрены ({len(r.get('denied', []))}): "
+              f"{', '.join(r['denied']) or '—'}")
+        f = r.get("focus") or {}
+        if f.get("cls"):
+            verdict = {True: "работа (как «не у компьютера»)",
+                       False: "неполезное"}.get(f.get("ok"), "не размечено")
+            exe = f" ({f['exe']})" if f.get("exe") else ""
+            print(f"Фокус сейчас: {f['cls']}{exe} — {verdict}")
+        if r.get("focus_held"):
+            print("Гейт капч активен: проверки присутствия не приходят")
+        if r.get("pending"):
+            print(f"Ждёт ответа на плашке: {r['pending']}")
+        return 0
+    action = args[0]
+    # метка требует КЛАСС; что-то иное — печатаем справку-шапку модуля
+    if action not in ("approve", "deny", "reset") or len(args) < 2:
+        print(__doc__)
+        return 1
+    # КЛАСС уходит как введён: точный «КЛАСС@exe» метит один бинарник,
+    # без «@» — весь класс (вайлдкард); как трактовать — решает демон
+    msg = {"cmd": "app_mark", "cls": args[1], "source": "cli"}
+    # reset — отдельный флаг «снять метку»; approve/deny — булевым ok
+    if action == "reset":
+        msg["reset"] = True
+    else:
+        msg["ok"] = action == "approve"
+    r = _pulse_ask(msg)
+    if r is None:
+        print("Пульс не отвечает (служба не запущена?). "
+              "Проверка:  systemctl status hranitel-pulse")
+        return 1
+    if r.get("ok") is False:
+        print(f"Ошибка: {r.get('error', '?')}")
+        return 1
+    print(f"Готово: {r.get('cls') or args[1]} — "
+          f"{'одобрено' if action == 'approve' else ('неполезно' if action == 'deny' else 'метка снята, плашка спросит снова')}")
+    return 0
+
+
+def cmd_status():
+    """Год, XP, отпуск — живой статус ЧЕРЕЗ СОКЕТ Пульса.
+
+    v1.7.0 (ревью 3, п.2): /var/lib/hranitel теперь root:root 711 —
+    ученик не читает (и не правит!) state.json напрямую; статус
+    отдаёт демон Пульса. Сокет недоступен (служба умерла/до старта) —
+    честная подсказка вместо чтения файла.
+    """
+    sys.path.insert(0, os.environ.get("HRANITEL_CORE_DIR",
+                                      "/opt/hranitel/core"))
+    import rules as _rules
+    ru = _rules.rules()
+    st = _pulse_status()
+    # None — демон молчит; ok=False с error — демон ответил отказом
+    if st is None or st.get("ok") is False and "error" in st:
+        # --json: машиночитаемый отказ — для скриптов и Web UI
+        if "--json" in sys.argv:
+            print(json.dumps({"ok": False, "error": "Пульс не отвечает"}, ensure_ascii=False))
+        else:
+            print("Пульс не отвечает (служба не запущена?). "
+                  "Проверка:  systemctl status hranitel-pulse")
+        return 1
+    if "--json" in sys.argv:
+        print(json.dumps(st, ensure_ascii=False, indent=2))
+        return 0
+    if not st.get("year_start"):
+        print("Год не начат: запусти hranitel init")
+        return 0
+    # страховка: демон не прислал расписание — показываем 4+1
+    w, r = st.get("schedule") or (4, 1)
+    print(f"Год: старт {st['year_start']}, цикл {w}+{r}")
+    print(f"XP нормы:    {st.get('xp_norm')} из "
+          f"{ru['xp_norm_start']}  (провалов: {st.get('fails_year', 0)})")
+    print(f"XP пропусков:{st.get('xp_skip')} из "
+          f"{ru['xp_skip_start']}  (пропусков: {st.get('skips_year', 0)})")
+    print(f"Отработано дней: {st.get('worked_days_total', 0)} "
+          f"(отпуск: {st.get('vacation_balance', 0)} дн. свободно, "
+          f"взято {st.get('vacation_days_taken', 0)})")
+    if st.get("vacation_active"):
+        print("ОТПУСК — все состояния заморожены")
+    print(f"Строгий режим: ещё {st.get('strict_left', 0)} "
+          f"рабочих дней первого цикла (пропуск = снос ОС)")
+    cooldown = int(ru["schedule_cooldown_workdays"])
+    on_sched = st.get("work_days_on_schedule", 0)
+    print(f"Люфт: {st.get('loss_budget_minutes')} мин "
+          f"(макс. {LOSS_BUDGET_MAX_MIN}); по графику отработано "
+          f"{on_sched} из {cooldown} раб. дн. "
+          f"(смена графика " + ("доступна)" if on_sched >= cooldown
+                                else "закрыта)"))
+    if st.get("penalty_day"):
+        print(f"ШТРАФНОЙ ДЕНЬ {st['date']}: люфт 0, "
+              f"проверки присутствия жёстче")
+    if st.get("sound_active"):
+        mins = (st.get("sound_off") or 0) // 60 + 1
+        print(f"Звук в ОС выключен ещё {mins} мин")
+    used = int(st.get("appeals_used") or 0)
+    quota = int(st.get("appeals_quota") or ru["appeals_per_year"])
+    print(f"Апелляции: {quota - used} из {quota} осталось "
+          f"(sudo hranitel appeal)")
+    if st.get("wipe_hold"):
+        print(f"ФИНАЛ ОТЛОЖЕН (окно апелляции) до "
+              f"{st['wipe_hold'].get('expires', '')[:16]}")
+    print("Лестница доработки: меньше 6 ч — полный штраф; 6 ч — 80 %; "
+          "7 ч — 60 % (sudo hranitel rules)")
+    return 0
+
+
+def cmd_api():
+    """Каскад ИИ-судьи: показать / проверить / добавить точку API (v1.4.0).
+
+    hranitel api list                — точки каскада из конфига
+    hranitel api test                — ЖИВАЯ проверка всех точек (1 запрос
+                                      на модель; «живой» маркер обновляется)
+    hranitel api ping BASE KEY MODEL — разовый пинг БЕЗ записи в конфиг
+    hranitel api add BASE KEY МОДЕЛИ [retries] [wait_s]
+                                     — дописать точку в конфиг (root) и
+                                       сразу пропинговать каждую модель
+    """
+    sys.path.insert(0, os.environ.get("HRANITEL_CORE_DIR",
+                                      "/opt/hranitel/core"))
+    import judge
+    from common import api_cascade
+    sub = sys.argv[2] if len(sys.argv) > 2 else "list"
+    conf = load_conf()
+    cascade = api_cascade(conf)
+
+    def _mask(key):
+        k = key or ""
+        # v1.8.0-ревью: короткий ключ (≤18) печатался ЦЕЛИКОМ в
+        # `hranitel api list` (команда доступна без root).
+        if len(k) > 8:
+            return k[:4] + "…" + k[-4:]
+        return "***" if k else "—"
+
+    if sub == "list":
+        if not cascade:
+            print("Каскад пуст: apiN_* в конфиге не задано "
+                  "(hranitel api add …).")
+            return 0
+        usable = [p for p in cascade if p.get("key")]
+        print(f"Каскад ИИ-судья: {len(cascade)} точек, обход по порядку "
+              f"({len(usable)} с ключами);" if usable else
+              f"Каскад ИИ-судья: {len(cascade)} точек (ключей НЕТ);")
+        print("первым пробуется последний «живой» (api_last_ok.json).")
+        for p in cascade:
+            print(f"  {p['n']}) {p['base']}")
+            if p.get("key"):
+                print(f"     ключ: {_mask(p['key'])}")
+            else:
+                print("     ключ: НЕ ЗАДАН (пусто или заглушка) — точка "
+                      "не опрашивается, впиши api%d_key" % p['n'])
+            print(f"     модели: {', '.join(p['models'])}")
+            print(f"     ретраи: {p['retries']}, пауза {p['wait']} с, "
+                  f"таймаут {p['timeout']} с")
+        if not usable:
+            print("\nНи одного ключа — судья работает только локально "
+                  "по числам. Впиши ключи: sudo hranitel api add …")
+        return 0
+
+    if sub == "test":
+        if not cascade:
+            print("Каскад пуст — проверять нечего.")
+            return 1
+        usable = [p for p in cascade if p.get("key")]
+        ok_any = False
+        for p in cascade:
+            if not p.get("key"):
+                print(f"  {p['base']}")
+                print(f"    ПАДА ключ не задан — точка не опрашивается "
+                      "(впиши api%d_key)" % p['n'])
+                continue
+            print(f"  {p['base']}")
+            for m in p["models"]:
+                ok, lat, note = judge.api_ping(conf, p["base"], p["key"], m,
+                                               timeout=p["timeout"])
+                mark = "ОК " if ok else "ПАДА"
+                print(f"    {mark} {m}: {lat} с — {note}")
+                ok_any = ok_any or ok
+        print()
+        if not usable:
+            print("НИ ОДНОЙ точки с ключами — судья работает локально. "
+                  "Впиши ключи: sudo hranitel api add …")
+            return 1
+        if ok_any:
+            print("Каскад жив: есть отвечающие точки (порядок уже "
+                  "учитывает «живой» маркер).")
+        else:
+            print("НИ ОДНА точка не ответила: вечером судья честно "
+                  "напишет «НЕ ОТПРАВЛЕН через API» и возьмёт вердикт "
+                  "локально. Проверь ключи/сеть или добавь точку: "
+                  "hranitel api add …")
+        return 0 if ok_any else 1
+
+    if sub == "ping":
+        if len(sys.argv) < 6:
+            print("Использование: hranitel api ping BASE KEY MODEL")
+            return 1
+        base, key, model = sys.argv[3], sys.argv[4], sys.argv[5]
+        ok, lat, note = judge.api_ping(conf, base, key, model)
+        print(f"{'ОК ' if ok else 'ПАДА'} {model} @ {base}: {lat} с — {note}")
+        return 0 if ok else 1
+
+    if sub == "add":
+        if len(sys.argv) < 6:
+            print("Использование: hranitel api add BASE KEY МОДЕЛИ_ЧЕРЕЗ_"
+                  "ЗАПЯТУЮ [retries] [wait_s]")
+            return 1
+        if os.geteuid() != 0 and os.environ.get("HRANITEL_EMULATION") != "1":
+            print("Конфиг пишет root: sudo hranitel api add …")
+            return 1
+        base = sys.argv[3].strip().rstrip("/")
+        key = sys.argv[4].strip()
+        models = ", ".join(x.strip() for x in sys.argv[5].split(",")
+                           if x.strip())
+        retries = sys.argv[6] if len(sys.argv) > 6 else ""
+        wait = sys.argv[7] if len(sys.argv) > 7 else ""
+        if not (base and models):
+            print("Нужны и адрес, и хотя бы одна модель.")
+            return 1
+        conf_path = os.environ.get("HRANITEL_CONF",
+                                   "/etc/hranitel/hranitel.conf")
+        # номер — следующий за существующими (api1_, api2_, …)
+        n = max([p["n"] for p in cascade], default=0) + 1
+        # точка ДОПИСЫВАЕТСЯ в конец конфига — живые ключи не трогаем
+        with open(conf_path, "a", encoding="utf-8") as f:
+            f.write("\n# точка каскада, добавлена hranitel api add\n")
+            f.write(f"api{n}_base = {base}\n")
+            f.write(f"api{n}_key = {key}\n")
+            f.write(f"api{n}_models = {models}\n")
+            if retries:
+                f.write(f"api{n}_retries = {retries}\n")
+            if wait:
+                f.write(f"api{n}_retry_wait_s = {wait}\n")
+        # v1.8.0-ревью: ключ не должен становиться world-readable
+        try:
+            os.chmod(conf_path, 0o640)
+        except OSError:
+            pass
+        print(f"Точка {n} дописана в конфиг. Пропингую каждую модель:")
+        rc = 0
+        for m in [x.strip() for x in models.split(",") if x.strip()]:
+            ok, lat, note = judge.api_ping(conf, base, key, m)
+            print(f"  {'ОК ' if ok else 'ПАДА'} {m}: {lat} с — {note}")
+            if not ok:
+                rc = 1
+        print("Порядок каскада: hranitel api list; вечером живая точка "
+              "идёт первой.")
+        return rc
+
+    print("Использование: hranitel api [list|test|ping|add]")
+    return 1
+
+
+def cmd_rules():
+    """Правила года (v1.5.0): показать / изменить.
+
+    hranitel rules                — таблица всех значений (что где значит)
+    hranitel rules set КЛЮЧ ЗН     — изменить (пишется в конфиг; демон
+                                    подхватит с ближайшего тика)
+    """
+    sys.path.insert(0, os.environ.get("HRANITEL_CORE_DIR",
+                                      "/opt/hranitel/core"))
+    import rules as rules_mod
+    args = sys.argv[2:]
+    if args and args[0] == "set":
+        if len(args) < 3:
+            print("Использование: hranitel rules set КЛЮЧ ЗНАЧЕНИЕ")
+            return 1
+        if os.geteuid() != 0 and os.environ.get("HRANITEL_EMULATION") != "1":
+            print("Конфиг пишет root: sudo hranitel rules set …")
+            return 1
+        key, value = args[1], " ".join(args[2:])
+        ok, val, err = rules_mod.validate(key, value)
+        if not ok:
+            print(f"{err}")
+            return 1
+        conf_path = os.environ.get("HRANITEL_CONF",
+                                   "/etc/hranitel/hranitel.conf")
+        # заменить существующую строку или дописать в конец
+        lines, found = [], False
+        try:
+            with open(conf_path, encoding="utf-8") as f:
+                # три равноправные формы записи: «key val», «key=val»,
+                # «key = val» — ловим все, чтобы не плодить дубли
+                for ln in f:
+                    if ln.strip().startswith(key + " ") or \
+                            ln.strip().startswith(key + "=") or \
+                            ln.split("=", 1)[0].strip() == key:
+                        lines.append(f"{key} = {val}\n")
+                        found = True
+                    else:
+                        lines.append(ln)
+        except OSError:
+            pass
+        if not found:
+            lines.append(f"{key} = {val}\n")
+        os.makedirs(os.path.dirname(conf_path), exist_ok=True)
+        with open(conf_path, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+        # v1.8.0-ревью: не понижать права конфига (в нём ключи API)
+        try:
+            os.chmod(conf_path, 0o640)
+        except OSError:
+            pass
+        import logs
+        logs.info("cli", "rule_set", key=key, value=val)
+        print(f"Принято: {key} = {val}. Демон подхватит с ближайшего тика "
+              "(правила действуют на следующие события).")
+        return 0
+    ru = rules_mod.rules()
+    print("Правила года (конфиг /etc/hranitel/hranitel.conf).")
+    print("Изменение: sudo hranitel rules set КЛЮЧ ЗНАЧЕНИЕ\n")
+    for key, default, lo, hi, label in rules_mod.SPEC:
+        rng = f" ({lo}…{hi})" if lo != "" else ""
+        print(f"  {key:30s} = {ru[key]}{rng}  — {label}")
+    print("\nЛестница доработки (penalty_ladder): меньше 6 ч чистой "
+          "работы — полный штраф; от 6 ч — 80 %; от 7 ч — 60 %.")
+    return 0
+
+
+def cmd_appeal():
+    """Апелляция на проваленный день (П3): объяснение уходит судье."""
+    sys.path.insert(0, os.environ.get("HRANITEL_CORE_DIR",
+                                      "/opt/hranitel/core"))
+    if os.geteuid() != 0 and os.environ.get("HRANITEL_EMULATION") != "1":
+        print("Только: sudo hranitel appeal [дата]")
+        return 1
+    import appeal as appeal_mod
+    import rules as rules_mod
+    date_s = sys.argv[2] if len(sys.argv) > 2 else None
+    if not date_s:
+        # по умолчанию — последний проваленный день без апелляции
+        from common import today_utc_date, JOURNAL_DIR as JD
+        state = load_json(STATE_PATH)
+        today = today_utc_date()
+        cands = []
+        d = today
+        for _ in range(14):
+            ds = d.strftime("%Y-%m-%d")
+            vp = os.path.join(JD, f"{ds}.verdict.json")
+            if os.path.exists(vp):
+                try:
+                    with open(vp, encoding="utf-8") as f:
+                        if (json.load(f) or {}).get("verdict") == "FAIL":
+                            cands.append(ds)
+                except (OSError, ValueError):
+                    pass
+            d -= timedelta(days=1)
+        # уже апеллированные дни выбрасываем — квота одна на день
+        cands = [c for c in cands if not appeal_mod.appeal_for(c, state)]
+        if not cands:
+            print("Проваленных дней без апелляции за последние две недели "
+                  "нет.")
+            return 1
+        date_s = cands[0]
+        if len(cands) > 1:
+            print("Проваленные дни без апелляции: " + ", ".join(cands))
+    ru = rules_mod.rules()
+    state = load_json(STATE_PATH)
+    used = int(state.get("appeals_used", 0))
+    quota = int(ru["appeals_per_year"])
+    print(f"Апелляция на {date_s}. Квота: {quota - used} из {quota} осталась.")
+    ok, err = appeal_mod.can_appeal(date_s, _now(), state)
+    if not ok:
+        print(err)
+        return 1
+    print("Объясни уважительную причину (что случилось и почему работа "
+          "не закрылась). Судья-ИИ проверит по данным дня и может "
+          "ОТКАЗАТЬ — гарантии нет.")
+    try:
+        text = input("> ").strip()
+    except EOFError:
+        text = ""
+    r = appeal_mod.submit(date_s, text, _now())
+    if not r.get("ok"):
+        print(r.get("error", "Ошибка"))
+        return 1
+    a = r.get("appeal") or {}
+    st = a.get("status")
+    if st == "accept":
+        print("ПРОЩЕНО:", a.get("reason", ""))
+        print("XP возвращены, штрафной день отменён, звук восстановлен.")
+    elif st == "reject":
+        print("ОТКЛОНЕНО:", a.get("reason", ""))
+        print("Наказание остаётся в силе; отказ — легитимный исход.")
+    else:
+        print("На рассмотрении:", a.get("last_note", ""))
+        print("Квота израсходована при подаче; решение запишется, "
+              "когда API ответит.")
+    print(f"Осталось апелляций: {r.get('quota_left', 0)}.")
+    return 0
+
+
+def _windows_user_dir():
+    """Профиль пользователя Windows (v1.14.3, баг №1) — для .wslconfig.
+
+    Порядок: спрашиваем у Windows (powershell/cmd), иначе ищем в
+    /mnt/c/Users профиль с AppData. Ничего не угадываем: не нашли —
+    None (доктор просто не покажет проверку .wslconfig).
+    """
+    users_dir = os.environ.get("HRANITEL_WIN_USERS_DIR", "/mnt/c/Users")
+    if not os.path.isdir(users_dir):
+        return None
+    # 1) спросить у Windows: имя текущего пользователя
+    for probe in ("powershell.exe", "/mnt/c/Windows/System32/"
+                                   "WindowsPowerShell/v1.0/powershell.exe"):
+        if os.path.sep not in probe and not shutil.which(probe) \
+                and not os.path.isfile(probe):
+            continue
+        try:
+            r = subprocess.run([probe, "-NoProfile", "-NonInteractive",
+                                "-Command", "[Environment]::UserName"],
+                               capture_output=True, text=True, timeout=6)
+            name = (r.stdout or "").strip().splitlines()[-1].strip() \
+                if (r.stdout or "").strip() else ""
+            if name:
+                cand = os.path.join(users_dir, name)
+                if os.path.isdir(cand) and os.path.isdir(
+                        os.path.join(cand, "AppData")):
+                    return cand
+        except Exception:
+            pass
+        break
+    # 2) скан профилей: настоящий профиль содержит AppData
+    try:
+        cands = [os.path.join(users_dir, d) for d in os.listdir(users_dir)
+                 if os.path.isdir(os.path.join(users_dir, d, "AppData"))
+                 and d not in ("Public", "All Users", "Default",
+                               "Default User", "defaultuser0",
+                               "defaultuser1000", "Windows")]
+    except OSError:
+        return None
+    # имя, совпадающее с учеником — приоритет; иначе единственный профиль
+    same = [c for c in cands
+            if os.path.basename(c).lower() == _doctor_user().lower()]
+    if len(same) == 1:
+        return same[0]
+    if len(cands) == 1:
+        return cands[0]
+    return None
+
+
+def _doctor_user():
+    """user= из конфига (для сопоставления профиля Windows)."""
+    try:
+        return (load_conf().get("user") or "").strip()
+    except Exception:
+        return ""
+
+
+def cmd_doctor():
+    """Самопроверка системы (v1.7.0, п.30 ревью 3).
+
+    Половина «тихих» поломок — окружение: мёртвый агент, недоступный
+    приёмник, не смонтированный архив, вотчеры ActivityWatch. Одна
+    команда проверяет всё живое; код возврата 1 — есть проблемы.
+    """
+    sys.path.insert(0, os.environ.get("HRANITEL_CORE_DIR",
+                                      "/opt/hranitel/core"))
+    import urllib.request as _url
+    import common
+    problems = []
+    oks = 0
+
+    def ok(name):
+        nonlocal oks
+        oks += 1
+        print(f"  OK    {name}")
+
+    def bad(name, hint=""):
+        problems.append(name)
+        print(f"  ПАДА  {name}" + (f"  → {hint}" if hint else ""))
+
+    print("Проверка Хранителя (hranitel doctor)\n")
+
+    # 1) конфиг
+    try:
+        conf = load_conf()
+        user = (conf.get("user") or "").strip()
+        if not user:
+            bad("конфиг: user= не задан",
+                "sudo hranitel init или пропиши user= в конфиге")
+        else:
+            import pwd
+            try:
+                pwd.getpwnam(user)
+                ok(f"конфиг: user={user} существует")
+            except KeyError:
+                bad(f"конфиг: пользователь {user} не найден в /etc/passwd")
+    except OSError:
+        bad(f"конфиг {common.CONF_PATH} не читается", "sudo bash install.sh")
+
+    # 2) демон Пульса (живой статус через сокет — состояние root-only)
+    st = _pulse_status()
+    if st is None:
+        bad("Пульс: демон не отвечает на сокете",
+            "systemctl status hranitel-pulse")
+    elif not st.get("year_start"):
+        # v1.14.8 (паритет с панелью, v1.8.2): до hranitel init это НЕ
+        # поломка — демон жив, год просто ещё не начат. Раньше CLI
+        # краснел «год не начат» и путал на свежей установке.
+        ok("Пульс: жив; год не начат (до hranitel init — это нормально)")
+        print("        начать год: sudo hranitel init (или кнопка в Web UI)")
+    else:
+        ok("Пульс: жив, год начат "
+           f"(день {st.get('year_day')}/{st.get('year_total')})")
+        # 3) агент сеанса — без него работа дня «не подтверждена»
+        if st.get("agent_alive"):
+            ok("агент сеанса: жив (сердцебиения приходят)")
+        else:
+            bad("агент сеанса: молчит",
+                "systemctl --user status hranitel-agent; лог: ~/журнал/система/agent.log (группа hranitel — перезайди в WSL)")
+
+    # 4) приёмник страниц и метки сайтов (127.0.0.1:8787)
+    try:
+        with _url.urlopen("http://127.0.0.1:8787/site_mark?url=https://example.com/doctor",
+                          timeout=5) as r:
+            sm = json.loads(r.read().decode())
+        if sm.get("ok"):
+            ok("приёмник: жив; метки сайтов работают")
+        else:
+            bad("приёмник: жив, но метки сайтов не отвечают",
+                "systemctl --user restart hranitel-pages")
+    except Exception:
+        bad("приёмник страниц не отвечает (127.0.0.1:8787)",
+            "systemctl --user status hranitel-pages")
+
+    # 5) ActivityWatch
+    # v1.14.7 (баг-репорт 2026-12-05): «все вотчеры на месте» теперь с
+    # ЧЕСТНОЙ деталью — какой клиент ведёт «сайты» и когда был
+    # последний бит данных (last_updated корзины). Корзину web.tab.current
+    # создаёт браузерное расширение ActivityWatch (aw-client-web) — в том
+    # числе из браузера на стороне Windows через mirrored-сеть (.wslconfig
+    # с networkingMode=mirrored, v1.14.3): встроенные вотчеры aw-qt её НЕ
+    # создают никогда. Без детали невозможно было понять, откуда корзина
+    # «сайты», если расширение в WSL-Яндексе не ставили.
+    try:
+        with _url.urlopen("http://localhost:5600/api/0/buckets",
+                          timeout=5) as r:
+            buckets = json.loads(r.read().decode()) or {}
+        # какие типы вотчеров реально шлют данные (окна/AFK/сайты)
+        kinds = {((m or {}).get("type") or "") for m in buckets.values()}
+        need = {"currentwindow", "afkstatus", "web.tab.current"}
+        missing = need - kinds
+        if missing:
+            bad("ActivityWatch: нет вотчеров " + ", ".join(sorted(missing)),
+                "запусти ActivityWatch (служба hranitel-aw в WSL)")
+        else:
+            # все три корзины есть — покажем возраст последнего бита
+            # каждого вотчера и клиента корзины «сайты»
+            def _last_bit_ru(meta):
+                try:
+                    lu = (meta or {}).get("last_updated") or ""
+                    age = datetime.now().timestamp() \
+                        - datetime.fromisoformat(lu).timestamp()
+                except (ValueError, TypeError):
+                    return "бита не было"
+                if age < -300:
+                    return "часы разошлись (бит из будущего)"
+                age = max(0.0, age)
+                if age < 60:
+                    return f"бит {int(age)} с назад"
+                if age < 3600:
+                    return f"бит {int(age // 60)} мин назад"
+                if age < 86400:
+                    return f"бит {age / 3600:.1f} ч назад"
+                return f"бит {age / 86400:.1f} дн назад"
+
+            def _freshest(btype):
+                best = None
+                for meta in buckets.values():
+                    if (meta or {}).get("type") == btype:
+                        if best is None or str((meta or {}).get("last_updated") or "") \
+                                > str((best or {}).get("last_updated") or ""):
+                            best = meta
+                return best
+
+            web = _freshest("web.tab.current") or {}
+            ok("ActivityWatch: вотчеры окон/AFK/сайтов на месте — "
+               f"окна: {_last_bit_ru(_freshest('currentwindow'))}, "
+               f"AFK: {_last_bit_ru(_freshest('afkstatus'))}, "
+               f"сайты: {(web.get('client') or 'расширение браузера')} — "
+               f"{_last_bit_ru(web)}")
+            print("        «сайты» ведёт браузерное расширение "
+                  "ActivityWatch (aw-client-web), не aw-qt: если в "
+                  "WSL-Яндексе его нет — пишет браузер на Windows "
+                  "через mirrored-сеть (§4.5); кто именно: curl "
+                  "localhost:5600/api/0/buckets/aw-watcher-web-*/"
+                  "events?limit=3")
+    except Exception:
+        # v1.14.8 (баг-репорт 2026-12-05 №2): после загрузки WSL
+        # ПОЛЬЗОВАТЕЛЬСКИЕ службы (hranitel-aw) стартуют при первом входе
+        # в сеанс — «не отвечает» в первую минуту после загрузки это не
+        # поломка. Отличаем по состоянию службы.
+        aw_state = "?"
+        try:
+            r = subprocess.run(
+                ["systemctl", "--user", "is-active", "hranitel-aw"],
+                capture_output=True, text=True, timeout=3)
+            aw_state = (r.stdout or "").strip().lower() or "?"
+        except Exception:
+            pass
+        if aw_state == "active":
+            bad("ActivityWatch не отвечает (localhost:5600)",
+                "служба hranitel-aw запущена, но REST молчит — WSL только "
+                "что загрузился? подожди минуту и повтори doctor; "
+                "journalctl --user -u hranitel-aw -n 30")
+        elif aw_state in ("activating", "failed"):
+            bad("ActivityWatch не отвечает (localhost:5600)",
+                "служба hranitel-aw падает/перезапускается — "
+                "journalctl --user -u hranitel-aw -n 30")
+        else:
+            bad("ActivityWatch не отвечает (localhost:5600)",
+                "systemctl --user start hranitel-aw (после загрузки WSL "
+                "службы ученика стартуют при первом входе в сеанс; "
+                "запустил sudo hranitel doctor? — запусти от себя)")
+
+    # 6) база страниц расширения
+    if os.path.exists(common.PAGES_DB):
+        ok("база страниц расширения существует")
+    else:
+        bad("базы страниц нет — расширение браузера ни разу не писало",
+            "поставь расширение из /opt/hranitel/extension")
+
+    # 6b) v1.9.0: звуковые сигналы (итоги смены/апелляций, лупы капчи
+    # и неполезного сайта) — без файлов демон молча пропускает звуки
+    try:
+        import shutil
+        import sound as _snd
+        # v1.14.7 (баг-репорт №2): сверка по КАРТЕ ИМЁН sound.py
+        # (file_path), а не по базам имён файлов — сигнал «test» лежит
+        # в файле test_signal.wav, и старая сверка (имя против базы
+        # файла) ложно ругалась «нет файлов test», хотя все сигналы
+        # работают.
+        _need = set(_snd.ONESHOTS) | set(_snd.LOOPS)
+        _miss = sorted(
+            n for n in _need
+            if not _snd.file_path(n)
+            or not os.path.isfile(_snd.file_path(n)))
+        if _miss:
+            bad("звуковые сигналы: нет файлов " + ", ".join(sorted(_miss)),
+                "переустанови сборку ЦЕЛИКОМ (sounds/ в /opt/hranitel)")
+        elif not shutil.which("paplay"):
+            bad("звуковые сигналы: нет paplay (pulseaudio-utils)",
+                "sudo apt-get install -y pulseaudio-utils")
+        else:
+            ok(f"звуковые сигналы: {len(_need)} файлов на месте, paplay есть")
+    except Exception:
+        bad("звуковые сигналы: не удалось проверить каталог звуков",
+            "переустанови сборку ЦЕЛИКОМ (sounds/ в /opt/hranitel)")
+
+    # 6c) v1.14.6: нотации — Pocket TTS (отдельная служба hranitel-tts)
+    # v1.14.8 (баг-репорт 2026-12-05 №3): сервер привязывает порт ПОСЛЕ
+    # загрузки модели — первые минуты после старта WSL он «не отвечает»,
+    # хотя служба жива и честно грузит модель в память (до ~10 мин).
+    # Старый доктор в этом окне кричал «не отвечает» и посылал в
+    # systemctl, хотя лечилось ожиданием. Теперь различаем состояния.
+    try:
+        import tts_pocket as _tts
+        if _tts.available():
+            ok("нотации: Pocket TTS на месте (служба hranitel-tts)")
+        else:
+            state = _tts.service_state()
+            if state == "active":
+                ok("нотации: Pocket TTS грузит модель (норма первые "
+                   "минуты после загрузки WSL, до 10 мин)")
+                print("        повтори hranitel doctor через пару минут; "
+                      "медленнее 10 мин — journalctl -u hranitel-tts -e")
+            elif state in ("activating", "failed"):
+                tail = _tts.journal_tail(4)
+                bad("нотации: служба Pocket TTS перезапускается/падает",
+                    "журнал: journalctl -u hranitel-tts -e"
+                    + (f"; последние строки: {tail}" if tail else ""))
+            elif state == "inactive":
+                bad("нотации: служба Pocket TTS выключена",
+                    "sudo systemctl enable --now hranitel-tts")
+            else:
+                bad("нотации: сервер Pocket TTS не отвечает",
+                    "systemctl status hranitel-tts; journalctl -u hranitel-tts -e")
+    except Exception:
+        bad("нотации: не удалось проверить Pocket TTS",
+            "systemctl status hranitel-tts; hranitel tts-test")
+
+    # 7) каталог архива (финал года пишет туда)
+    dest = (load_conf().get("windows_archive_dir") or "").strip()
+    if dest:
+        from common import expand
+        import year as year_mod
+        dd = expand(dest)
+        arch_ok, arch_why = year_mod._archive_dest_ok(dd)
+        if arch_ok:
+            ok(f"архив: {dest} — {arch_why}")
+        else:
+            bad(f"архив: {dest} не подходит — {arch_why}",
+                "путь должен лежать на смонтированном Windows-разделе "
+                "вне дома ученика (например /mnt/c/Users/<имя>/Учёба)")
+    else:
+        bad("windows_archive_dir не задан — финал года не сможет "
+            "сохранить архив", "sudo hranitel init (шаг архива)")
+
+    # 7b) v1.14.3 (баг №1): .wslconfig — лимит памяти WSL. Установщик
+    # создаёт его сам; если файла нет или в нём нет лимита — WSL может
+    # съедать половину RAM плюс своп (на 8 ГБ это душит Windows)
+    try:
+        import wsl as _wsl_mod
+        if _wsl_mod.is_wsl():
+            _win_user = _windows_user_dir()
+            if _win_user:
+                _wslcfg = os.path.join(_win_user, ".wslconfig")
+                if os.path.isfile(_wslcfg) \
+                        and "memory=" in open(_wslcfg, encoding="utf-8",
+                                             errors="ignore").read():
+                    ok(f"WSL: .wslconfig с лимитом памяти на месте "
+                       f"({_win_user.replace('/mnt/c', 'C:')}\\)")
+                else:
+                    bad("WSL: .wslconfig не задан — WSL может занять 50% RAM "
+                        "+ своп (на 8 ГБ это душит Windows и браузер)",
+                        "создай файл с [wsl2] memory=4GB swap=4GB — см. "
+                        "инструкцию §4.6, или перезапусти sudo bash "
+                        "install.sh (создаст сам)")
+    except Exception:
+        pass
+
+    # 8) каскад API судьи (конфигурация; живой пинг — hranitel api test)
+    # v1.14.3 (баг №3): считаются ТОЛЬКО точки с ключами — заглушки из
+    # примера конфига больше не «делают вид», что API настроены
+    try:
+        from common import api_cascade
+        pts = api_cascade()
+        usable = [p for p in pts if p.get("key")]
+        if usable:
+            extra = (f"; ещё {len(pts) - len(usable)} без ключей"
+                     if len(pts) > len(usable) else "")
+            ok(f"каскад API: {len(usable)} точек с ключами{extra} "
+               f"(живой пинг: sudo hranitel api test)")
+        elif pts:
+            bad("каскад API: {0} точек, но ключи не заданы (заглушки/пусто) — "
+                "ИИ-запросы наружу не уйдут".format(len(pts)),
+                "впиши ключи: Web UI → Настройки → API, или "
+                "sudo hranitel api add БАЗА КЛЮЧ МОДЕЛИ")
+        else:
+            bad("каскад API не настроен", "sudo hranitel api add …")
+    except Exception:
+        bad("каскад API: не удалось прочитать конфиг")
+
+    # 9) systemd-службы (только чтение — доступно без root)
+    # v1.14.3 (баг №4): один вызов systemctl на все юниты — в WSL каждый
+    # is-active стоит сотни мс, четыре подряд тормозили доктора
+    try:
+        _units = ("hranitel-pulse", "hranitel-evening.timer",
+                 "hranitel-year.timer", "hranitel-ui")
+        r = subprocess.run(["systemctl", "is-active", *_units],
+                            capture_output=True, text=True, timeout=10)
+        _states = (r.stdout or "").split()
+        for _u, _s in zip(_units, _states):
+            if _s == "active":
+                ok(f"служба {_u}: активна")
+            else:
+                bad(f"служба {_u}: не активна",
+                    "sudo systemctl enable --now " + _u)
+    except Exception:
+        print("  (systemctl недоступен — пропуск проверки служб)")
+
+    print()
+    if problems:
+        print(f"ПРОБЛЕМ: {len(problems)}. Подсказки — в строках ПАДА выше.")
+        # v1.8.0-r6: телеметрия — падения окружения видны в журнале
+        # боевой работы и после закрытия терминала
+        try:
+            import telemetry
+            telemetry.record("doctor", problems=problems[:12],
+                             ok=oks)
+        except Exception:
+            pass
+        return 1
+    print("ВСЁ ЖИВО. Система настроена и работает.")
+    try:
+        import telemetry
+        telemetry.record("doctor", problems=[], ok=oks)
+    except Exception:
+        pass
+    return 0
+
+
+def cmd_ui():
+    """Запуск Web UI / JSON API сервера Хранителя (v1.8.0)."""
+    core_dir = os.environ.get("HRANITEL_CORE_DIR", "/opt/hranitel/core")
+    if core_dir not in sys.path:
+        sys.path.insert(0, core_dir)
+    import webbrowser
+    import ui_server
+    host = os.environ.get("HRANITEL_UI_HOST", "127.0.0.1")
+    port = int(os.environ.get("HRANITEL_UI_PORT", "8788"))
+    no_open = False
+    # разбор опций вручную: --host/--port съедают значение (i += 2),
+    # --no-open — флаг; неизвестные аргументы пропускаем молча
+    args = sys.argv[2:]
+    i = 0
+    while i < len(args):
+        if args[i] == "--host" and i + 1 < len(args):
+            host = args[i + 1]
+            i += 2
+        elif args[i] == "--port" and i + 1 < len(args):
+            port = int(args[i + 1])
+            i += 2
+        elif args[i] == "--no-open":
+            no_open = True
+            i += 1
+        else:
+            i += 1
+    # браузер открываем ДО блокирующего запуска сервера
+    if not no_open:
+        try:
+            webbrowser.open(f"http://{host}:{port}")
+        except Exception:
+            pass
+    ui_server.run_server(host, port)
+    return 0
+
+
+def cmd_telemetry():
+    """Журнал боевой работы (v1.8.0-r6): status | export | path."""
+    sys.path.insert(0, os.environ.get("HRANITEL_CORE_DIR",
+                                      "/opt/hranitel/core"))
+    import telemetry
+    sub = sys.argv[2] if len(sys.argv) > 2 else "status"
+    if sub == "path":
+        p = telemetry.events_path()
+        print(p or "журнал недоступен (нет прав на запись никуда)")
+        return 0
+    if sub == "export":
+        dest = sys.argv[3] if len(sys.argv) > 3 else None
+        path, n = telemetry.export(dest)
+        print(f"Выгрузка телеметрии: {path}")
+        print(f"событий внутри: {n} (за 30 дней, не больше 4000)")
+        print("Отправь этот файл вместе с баг-репортом —")
+        print("система сама НЕ отправляет ничего.")
+        return 0
+    if sub != "status":
+        print("Использование: hranitel telemetry [status|export|path]")
+        return 1
+    st = telemetry.status(days=14)
+    if not st["events"]:
+        print("Телеметрия пуста (последние 14 дней событий нет).")
+        print(f"Журнал: {st['path']}")
+        return 0
+    print(f"Журнал боевой работы (сборка {st['build']}, 14 дней)")
+    print(f"Событий: {st['events']}  "
+          f"({st['first_ts']} … {st['last_ts']})")
+    print(f"Файл: {st['path']} "
+          f"({st['size_b']} байт; ротация при 2 МБ)")
+    print(f"\nПо типам: "
+          + ", ".join(f"{k}={v}" for k, v in sorted(
+              st["counts"].items())))
+    if st["verdicts"]:
+        line = ", ".join(f"{k}={v}" for k, v in
+                         sorted(st["verdicts"].items()))
+        print(f"Вердикты: {line}")
+    print(f"Каскад API: отказов целиком — {st['api_down']}; "
+          f"переводов часов — {st['clock_jumps']}")
+    for errs in st["api_down_errors"]:
+        if errs:
+            print("  последний отказ: " + "; ".join(errs))
+    if st["last"]:
+        print("\nПоследние события:")
+        for e in st["last"]:
+            tail = " ".join(f"{k}={e[k]}" for k in e
+                             if k not in ("ts", "v", "kind"))
+            print(f"  {e.get('ts')} {e.get('kind')} {tail}")
+    print("\nПолная выгрузка для баг-репорта: hranitel telemetry export")
+    return 0
+
+
+def main():
+    # диспетчер команд; без аргумента — статус (самый частый вызов)
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    # init: мастер первого запуска (год/расписание/люфт/архив/API) — sudo
+    if cmd == "init":
+        return cmd_init()
+    # evening: отчёт + вердикт; обычно его гоняет таймер 23:30 (root),
+    # вручную можно с датой — заодно догонит все необработанные дни
+    if cmd == "evening":
+        return cmd_evening(sys.argv[2] if len(sys.argv) > 2 else None)
+    # api: каскад ИИ-судьи; list/test/ping — всем, add — sudo (конфиг)
+    if cmd == "api":
+        return cmd_api()
+    # rules: просмотр — всем; set КЛЮЧ ЗНАЧЕНИЕ — sudo (пишет конфиг)
+    if cmd == "rules":
+        return cmd_rules()
+    # appeal: апелляция на проваленный день (П3, квота из правил) — sudo
+    if cmd == "appeal":
+        return cmd_appeal()
+    # vacation N: отпуск из начисленных с завтра; сдвигает якорь — sudo
+    if cmd == "vacation":
+        return cmd_vacation()
+    # schedule W R: сменить цикл; кулдаун 7 раб. дней по текущему — sudo
+    if cmd == "schedule":
+        return cmd_schedule()
+    # year-check: проверка года (архив/снос) — отдельный ПРОЦЕСС ядра
+    # year.py (не импорт: у него свой вывод и код возврата)
+    if cmd == "year-check":
+        core_dir = os.environ.get("HRANITEL_CORE_DIR", "/opt/hranitel/core")
+        return subprocess.run(
+            [sys.executable, os.path.join(core_dir, "year.py")]).returncode
+    # summary период: сводка month|quarter|half|year — тоже отдельный
+    # процесс (summary.py), аргументы пробрасываются как есть
+    if cmd == "summary":
+        core_dir = os.environ.get("HRANITEL_CORE_DIR", "/opt/hranitel/core")
+        return subprocess.run(
+            [sys.executable, os.path.join(core_dir, "summary.py")] +
+            sys.argv[2:]).returncode
+    # status: год/XP/отпуск/кулдауны — доступно ученику (данные из сокета)
+    if cmd == "status":
+        return cmd_status()
+    # app: метки приложений (list/approve/deny/reset, «КЛАСС@exe») — всем
+    if cmd == "app":
+        return cmd_app()
+    # doctor: самопроверка окружения и служб; код 1 = есть проблемы
+    if cmd == "doctor":
+        return cmd_doctor()
+    # telemetry: локальный журнал боевой работы (status/export/path)
+    if cmd == "telemetry":
+        return cmd_telemetry()
+    # ui: поднять Web UI/JSON API вручную (обычно уже служит на :8788)
+    if cmd == "ui":
+        return cmd_ui()
+    # стенд [нотации|вердикт|апелляция|звуки]: v1.14.4 — тестовые стенды
+    # гоняют БОЕВОЙ код (judge/appeal/notation/sound) по твоим API,
+    # вводные данные эмулируются в песочнице ~/.hranitel-stands/
+    if cmd in ("стенд", "стенды", "stand"):
+        return cmd_stand()
+    # tts-test [текст]: проверка движка озвучки (v1.14.6)
+    if cmd == "tts-test":
+        return cmd_tts_test()
+    # неизвестная команда — печатаем справку-шапку, код возврата 1
+    print(__doc__)
+    return 1
+
+
+def cmd_tts_test():
+    """v1.14.6: проверка озвучки нотаций (Pocket TTS).
+
+    v1.14.8: если служба жива, но модель ещё грузится (норма первые
+    минуты после загрузки WSL — порт привязывается ПОСЛЕ загрузки
+    модели), ждём до 10 минут с живым прогрессом, а не падаем сразу.
+    """
+    sys.path.insert(0, os.environ.get("HRANITEL_CORE_DIR",
+                                     "/opt/hranitel/core"))
+    import time as _time
+    import tts_pocket
+    from common import load_conf
+    conf = load_conf()
+    voice = str(conf.get("tts_voice", "male_deep") or "male_deep")
+    text = " ".join(sys.argv[2:]) or \
+        "Проверка голоса Хранителя. Нотация звучит."
+    print(f"Движок: Pocket TTS; голос: {voice}")
+    if not tts_pocket.available():
+        state = tts_pocket.service_state()
+        if state in ("active", "activating", "failed"):
+            print("Сервер Pocket TTS грузит модель (служба запущена) — "
+                  "жду до 10 мин, это норма после загрузки WSL...")
+            deadline = _time.time() + 600
+            while _time.time() < deadline:
+                if tts_pocket.available():
+                    break
+                _time.sleep(5)
+            else:
+                print("Так и не поднялся за 10 минут. Журнал службы:")
+                print(tts_pocket.journal_tail(15)
+                      or "journalctl -u hranitel-tts -e")
+                return 1
+        else:
+            print(f"Сервер Pocket TTS не запущен (служба: {state}). "
+                  "Проверь: systemctl status hranitel-tts; журнал: "
+                  "journalctl -u hranitel-tts -e")
+            return 1
+    out = os.path.join(tempfile.gettempdir(), "hranitel-tts-test.wav")
+    ok, dur, err = tts_pocket.synthesize(text, out, voice)
+    if not ok:
+        print("ОШИБКА:", err)
+        return 1
+    print(f"OK: {out} ({dur:.1f} с)")
+    return 0
+
+
+def cmd_stand():
+    """v1.14.4: запуск тестовых стендов (боевой код, эмулируются данные)."""
+    stands = {
+        "нотации": ("stand_notation.py", "ИИ-критик зачитывает нотацию вслух"),
+        "нотация": ("stand_notation.py", "ИИ-критик зачитывает нотацию вслух"),
+        "вердикт": ("stand_verdict.py", "вечерний суд: вердикт + разбор наставника"),
+        "апелляция": ("stand_appeal.py", "подача апелляции + суд ИИ + звук итога"),
+        "звуки": ("stand_sounds.py", "диагностика цепочки + все сигналы"),
+    }
+    if len(sys.argv) < 3 or sys.argv[2] not in stands:
+        print("Стенды Хранителя (v1.14.6): боевой код, эмулируемые данные.")
+        print("Песочница: ~/.hranitel-stands/ (боевые каталоги не трогаются)")
+        print("Конфиг:    ~/.hranitel-stands/hranitel.conf (ключи API — твои)")
+        print("")
+        print("  hranitel стенд нотации     — ИИ-критик зачитывает нотацию")
+        print("  hranitel стенд вердикт      — вечер: вердикт + разбор (60 с)")
+        print("  hranitel стенд вердикт fast — то же, пауза 5 с")
+        print("  hranitel стенд апелляция     — подача + суд ИИ + звук")
+        print("  hranitel стенд звуки         — все сигналы + диагностика")
+        return 0
+    script, _ = stands[sys.argv[2]]
+    here = os.path.dirname(os.path.abspath(__file__))
+    stands_dir = os.path.abspath(os.path.join(here, "..", "stands"))
+    if not os.path.isdir(stands_dir):
+        stands_dir = "/opt/hranitel/stands"
+    path = os.path.join(stands_dir, script)
+    if not os.path.isfile(path):
+        print(f"Нет стенда: {path} (переустанови: sudo bash install.sh)")
+        return 1
+    return subprocess.run([sys.executable, path] + sys.argv[3:]).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

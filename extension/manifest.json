@@ -1,0 +1,48 @@
+{
+  "manifest_version": 3,
+  "name": "Хранитель — Пульт смены",
+  "version": "1.14.8",
+  "description": "Пульт смены, уведомления, проверки присутствия и метки полезности сайтов. Учёт неполезного времени. Всё остаётся на вашем компьютере.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAr4UWCLdpm/8Vseuc6VHyBpV+FHAS3iNZ2McqbB8XcgJcqG7Qqe3FExtVUGgJN/vsagCaLXZOrRJZv4L6loGzyxOO/B9JpHSdPkTIany5CvHXxU+ASF6TDRNR1pqMqQxG64fPs0CdBCR5VYmzEqcD2xF+1xuvABzOhg6E8ekY7cHKHu/6F1iirD8Dzlw1ftmQhNhapPsXvjQ0WanonaXStSu8btqCTvGSDR7ZOGix4tctqDayhumwtnVFvcFXJfyzqkZnPqtXcAH9XM7Asf10UnY527mO9aMXxA47HxKQankquAW/bD8FX8iL+6QskzPqpk6uI2cbLWUqcpMBeXK3iQIDAQAB",
+  "permissions": [
+    "webNavigation",
+    "tabs",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "incognito": "spanning",
+  "action": {
+    "default_title": "Хранитель — пульт смены",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

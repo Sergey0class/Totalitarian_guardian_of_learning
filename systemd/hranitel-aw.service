@@ -1,0 +1,29 @@
+# ActivityWatch (aw-qt) — учёт окон и AFK: данные для отчётов, судьи
+# и проверок присутствия. Пользовательская служба ученика (ставится
+# только при наличии /opt/activitywatch), стартует при входе в сеанс.
+# Если упала: journalctl --user -u hranitel-aw -e; без AW панель
+# честно показывает «телеметрия неполная» (см. QT_QPA_PLATFORM ниже).
+[Unit]
+Description=Хранитель — ActivityWatch в WSLg (учёт окон и сайтов)
+# v1.3.0 (WSL): в WSLg нет автозапуска .desktop рабочего стола —
+# ActivityWatch запускается пользовательской службой. DISPLAY=:0 —
+# XWayland от WSLg (окна видны на рабочем столе Windows).
+After=graphical-session.target
+
+[Service]
+Type=simple
+Environment=DISPLAY=:0
+# v1.8.1-r8 (инцидент 2026-12-02): aw-qt валился с SIGABRT на трей-иконке —
+# «Could not load the Qt platform plugin "xcb"» (в WSLg нет настоящего
+# системного лотка). Отрисовка Qt уходит в offscreen: ни окна, ни трея,
+# а сервер и вотчеры окон/AFK работают как ни в чём. Трей в WSLg всё
+# равно не показывался — потерь нет. Вторая половина лечения — пакет
+# libxcb-cursor0 (ставит install.sh r8) для случаев, когда Qt всё же
+# доходит до xcb.
+Environment=QT_QPA_PLATFORM=offscreen
+ExecStart=/opt/activitywatch/aw-qt
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

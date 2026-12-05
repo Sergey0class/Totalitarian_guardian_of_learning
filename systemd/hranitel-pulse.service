@@ -1,0 +1,28 @@
+# Демон «Пульс» — сердце системы: таймер рабочего дня, проверки и
+# капчи, полоски XP, наказания, звук, нотации. Системная служба
+# (root, multi-user.target): стартует при загрузке машины.
+# Если упала: journalctl -u hranitel-pulse -e; Restart=always сам
+# поднимает демона (задержка 5 с, лимита старта нет); подозреваемый
+# №1 — битое state.json (журнал подскажет; дальше «hranitel doctor»).
+[Unit]
+Description=Хранитель — Пульс (таймер рабочего дня)
+After=network.target
+# v1.7.0 (завершение Windows / wsl --shutdown): демону мониторинга
+# НЕЛЬЗЯ «сдаваться» после серии быстрых падений — иначе на битом
+# state.json система молча перестаёт следить до ручного перезапуска.
+# Снимаем лимит старта вовсе: Restart=always должен означать всегда.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/hranitel/core/pulse-core.py
+Restart=always
+RestartSec=5
+# v1.7.0: /run/hranitel создаёт systemd (tmpfs живёт ровно столько,
+# сколько служба; при остановке каталог убирается сам — нет мусора
+# после сбоев). Режим 0755: ученик (группа hranitel) проходит к сокету.
+RuntimeDirectory=hranitel
+RuntimeDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target

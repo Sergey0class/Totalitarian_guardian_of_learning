@@ -1,0 +1,19 @@
+# Вечерний конвейер (oneshot): «hranitel evening» — отчёт дня,
+# ИИ-судья, вердикт, списание XP, наказания, догон пропущенных дней.
+# Сама не включается — её запускает hranitel-evening.timer (23:30).
+# Если упала: journalctl -u hranitel-evening -e; повтор вручную:
+# sudo hranitel evening.
+[Unit]
+Description=Хранитель — вечерний отчёт и вердикт
+
+[Service]
+Type=oneshot
+# v1.7.0 (ревью 3, п.20): потолок вечера — каскад API с ретраями и
+# паузами мог тянуть часы (особенно догон многих дней); автомат
+# защиты теперь рвёт тупики, а таймаут гарантирует конец.
+TimeoutStartSec=90min
+# v1.14.3 (баг №5): догонный вечер (Persistent=true после простоя
+# машины) стартует раньше пользовательских служб — отчёт должен
+# дождаться ActivityWatch (до 45 с; см. report._aw_wait_ready)
+Environment=HRANITEL_EVENING_SERVICE=1
+ExecStart=/opt/hranitel/bin/hranitel evening

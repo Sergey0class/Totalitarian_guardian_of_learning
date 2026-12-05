@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<!-- Пульт Хранителя (popup расширения): разметку наполняет popup.js —
+     цикл, ошибка, капча присутствия, плашка приложения, статус, кнопки
+     смены, тумблер «Работа не у компьютера», ссылка на Web UI. -->
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0;
+        font-family: "Segoe UI", system-ui, -apple-system, sans-serif; }
+    body { width: 320px; background: #0f172a; color: #f1f5f9; padding: 16px; }
+    h1 { font-size: 16px; margin-bottom: 2px; }
+    .cycle { font-size: 12.5px; color: #94a3b8; margin-bottom: 12px; }
+    .status { background: #1e293b; border-radius: 12px; padding: 12px 14px;
+              margin-bottom: 12px; font-size: 14px; line-height: 1.55; }
+    .status b { font-size: 22px; font-variant-numeric: tabular-nums; }
+    .row { display: flex; justify-content: space-between; gap: 8px; }
+    .row .k { color: #94a3b8; }
+    .warn { color: #fbbf24; }
+    .err  { color: #f87171; }
+    .ok   { color: #34d399; }
+    .cap { background: #450a0a; border: 1px solid #b91c1c; color: #fecaca;
+           border-radius: 12px; padding: 12px 14px; margin-bottom: 12px;
+           font-size: 14px; }
+    button { width: 100%; border: none; border-radius: 10px;
+             padding: 13px 16px; font-size: 15.5px; font-weight: 700;
+             cursor: pointer; margin-bottom: 8px; }
+    button:disabled { opacity: .45; cursor: default; }
+    .start { background: #059669; color: #fff; }
+    .start:hover:not(:disabled) { background: #047857; }
+    .break { background: #d97706; color: #fff; }
+    .break:hover:not(:disabled) { background: #b45309; }
+    .close { background: #334155; color: #e2e8f0; }
+    .close:hover:not(:disabled) { background: #475569; }
+    .ui-link { display: block; text-align: center; margin-top: 6px;
+               font-size: 12.5px; color: #7dd3fc; text-decoration: none; }
+    .err-msg { background: #450a0a; color: #fecaca; font-size: 12.5px;
+               border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; }
+    /* v1.11.0: тумблер «работа не у компьютера» */
+    .away { background: #1e293b; border: 1px solid #334155;
+            border-radius: 12px; padding: 10px 12px; margin: 4px 0 10px; }
+    .away.on { background: #422006; border-color: #d97706; }
+    .away-row { display: flex; align-items: center; gap: 8px;
+                cursor: pointer; font-size: 13.5px; font-weight: 700; }
+    .away-row input { width: 16px; height: 16px; accent-color: #d97706;
+                      cursor: pointer; margin: 0; }
+    .away-hint { font-size: 11.5px; color: #94a3b8; margin-top: 6px;
+                 line-height: 1.45; }
+    .away.on .away-hint { color: #fbbf24; }
+    /* v1.12.0: плашка «Это полезное приложение?» в пульте */
+    .appgate { background: #1e2a4a; border: 1px solid #3b82f6;
+               border-radius: 12px; padding: 12px 14px; margin-bottom: 12px;
+               font-size: 13.5px; line-height: 1.5; }
+    .appgate b { color: #93c5fd; }
+    .appgate .btns { display: flex; gap: 8px; margin-top: 8px; }
+    .appgate .btns button { margin-bottom: 0; font-size: 13.5px;
+                            padding: 10px 8px; }
+    .appgate .yes { background: #059669; color: #fff; }
+    .appgate .no  { background: #b91c1c; color: #fff; }
+    .focus-app { color: #34d399; }
+  </style>
+</head>
+<body>
+  <h1>Хранитель — пульт смены</h1>
+  <!-- Строка цикла: «Рабочие 4+1 · год: день N из 365» -->
+  <div class="cycle" id="cycle">…</div>
+  <!-- Ошибка сервера/команды (текст пишет popup.js) -->
+  <div class="err-msg" id="err" style="display:none"></div>
+  <!-- Капча «Ты здесь?»: блок с отсчётом + кнопка «Я здесь» -->
+  <div class="cap" id="cap" style="display:none"></div>
+  <!-- Плашка «Это полезное приложение?» (запасная точка ответа) -->
+  <div class="appgate" id="appgate" style="display:none"></div>
+  <!-- Главный статус: таймеры, норма, фокус, списания, XP, штрафной день -->
+  <div class="status" id="status">Загрузка…</div>
+  <!-- Кнопки смены: видимость и подписи переключает popup.js по state -->
+  <button class="start" id="btn-start">Начать смену</button>
+  <button class="break" id="btn-break">Перерыв</button>
+  <button class="close" id="btn-close">Закончить смену</button>
+  <!-- Тумблер «Работа не у компьютера» — виден только в идущей смене -->
+  <div class="away" id="away" style="display:none">
+    <label class="away-row">
+      <input type="checkbox" id="away-toggle">
+      <span>Работа не у компьютера</span>
+    </label>
+    <div class="away-hint" id="away-hint">Проверки присутствия не
+      приходят (в любом режиме дня), тишина считается работой.
+      Метки сайтов, списания и вечерний вердикт — как обычно.</div>
+  </div>
+  <!-- Полный интерфейс: журналы, правила, апелляции (Web UI на 8788) -->
+  <a class="ui-link" href="http://127.0.0.1:8788/" target="_blank">
+    Открыть Web UI (журналы, правила, апелляции)</a>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+# Приёмник страниц: принимает POST от браузерного расширения на
+# 127.0.0.1:8787, пишет pages.db (метки сайтов, биты неполезного
+# времени). Пользовательская служба ученика, стартует при входе.
+# Если упала: journalctl --user -u hranitel-pages -e; проверить,
+# что порт 8787 свободен (ss -ltn); без приёмника расширение молчит.
+[Unit]
+Description=Хранитель — приёмник страниц (127.0.0.1:8787)
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/hranitel/core/receiver.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

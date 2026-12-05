@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Пульс — клиент таймера (кнопки дня).
+
+Команды:
+  pulse              статус дня одной строкой
+  pulse start        начать день
+  pulse break        перерыв
+  pulse back         возврат к работе
+  pulse close        закрыть день (отчёт и вердикт уйдут сами)
+  pulse panel        окно с кнопками (yad)
+  pulse mon          строка для панели XFCE (xfce4-genmon)
+  pulse budget N     сменить бюджет потерь (действует через 24 ч)
+  pulse json         полный статус в JSON
+  pulse ui           открыть или показать адрес Web UI
+"""
+# ==================================================================
+# Роль: клиент демона «Пульс». Сам ничего не решает и на диск не
+# пишет — каждая команда уходит JSON-строкой на unix-сокет демона
+# (SOCKET_PATH из core/common.py; /run/hranitel/pulse.sock), ответ
+# читается до «\n». root не нужен: сокет доступен группе hranitel.
+# panel — цикл yad-окон: действие выполняется перезапуском этого же
+# скрипта с нужной командой. Диспетчер — main() ниже; без аргумента —
+# статус дня одной строкой.
+# ==================================================================
+import json
+import os
+import socket
+import subprocess
+import sys
+
+# подключаем ядро: путь сокета, human()-форматирование, потолок бюджета
+sys.path.insert(0, os.environ.get("HRANITEL_CORE_DIR", "/opt/hranitel/core"))
+from common import SOCKET_PATH, human, LOSS_BUDGET_MAX_MIN  # noqa: E402
+
+
+def ask(msg):
+    # unix-сокет демона; таймаут 10 с — вместо зависания «не отвечает»
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(10)
+    try:
+        s.connect(SOCKET_PATH)
+        s.sendall((json.dumps(msg) + "\n").encode())
+        buf = b""
+        # демон отвечает одной JSON-строкой, завершённой «\n»;
+        # пустой chunk = соединение закрыто — выходим, не зацикливаясь
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        return json.loads(buf.decode())
+    except (OSError, ValueError) as e:
+        return {"ok": False, "error": f"Пульс не отвечает: {e}"}
+    finally:
+        s.close()
+
+
+def line(st):
+    parts = []
+    state = st.get("state")
+    w, n = st.get("work_s", 0), st.get("norm_s", 8 * 3600)
+    if st.get("sound_active"):
+        parts.append(f"ЗВУК ВЫКЛ до {st.get('sound_off', 0) // 60 + 1} мин")
+    if st.get("penalty_day"):
+        parts.append("ШТРАФНОЙ ДЕНЬ (люфт 0, проверки жёстче)")
+    # предсказатель исхода дня: risk/doom — норма под угрозой,
+    # late_start — старт так поздно, что норма уже не влезает
+    pr = st.get("predict") or {}
+    if pr.get("level") == "risk":
+        parts.append("Риск провала нормы")
+    elif pr.get("level") == "doom":
+        parts.append("Норму не закрыть — доработай, штраф меньше")
+    elif pr.get("level") == "late_start":
+        parts.append("Поздний старт — норма уже не влезает")
+    if state == "none":
+        parts.append("День не начат")
+    elif state == "closed":
+        parts.append("День закрыт")
+    else:
+        mark = {"work": "РАБОТА", "break": "перерыв"}.get(state, state)
+        # v1.8.0: зачёт смены — ЧИСТАЯ работа (минус неполезные сайты)
+        un = st.get("unuseful") or {}
+        clean = un.get("clean_work_s", w)
+        parts.append(f"{mark}: чистыми {human(clean)} из {human(n)}"
+                     + (f" (списано {human(un.get('s', 0))})"
+                        if un.get("s", 0) >= 60 else ""))
+        parts.append(f"потери {human(st.get('loss_s', 0))} из "
+                     f"{human(st.get('loss_budget_s', 0))}")
+        if st.get("kind") == "voluntary":
+            parts.append("(выходной/отпуск, без вердикта)")
+    # по графику день рабочий, а смена не начата — прямой пинок
+    if state == "none" and st.get("shift_not_started"):
+        parts.append("СМЕНА НЕ НАЧАТА — запусти: pulse start")
+    if st.get("year_day"):
+        parts.append(f"год: {st['year_day']}/{st.get('year_total', 365)}")
+    xp_n = st.get("xp_norm")
+    xp_s = st.get("xp_skip")
+    if xp_n is not None:
+        parts.append(f"XP {xp_n}/{xp_s}")
+    if st.get("strict_left"):
+        parts.append(f"строгий: {st['strict_left']} дн.")
+    ap_q = st.get("appeals_quota")
+    if ap_q:
+        parts.append(f"апелляции: {ap_q - (st.get('appeals_used') or 0)}")
+    return " | ".join(parts)
+
+
+def panel():
+    """Окно кнопок. yad закрывается после каждого действия."""
+    # подписи кнопок; None — выход из панели без действия
+    labels = {"start": "Начать смену", "break": "Перерыв",
+              "back": "Вернуться к работе", "close": "Закончить смену", None: "Выход"}
+    # цикл панели: свежий статус → окно yad → действие → снова статус
+    while True:
+        st = ask({"cmd": "status"})
+        txt = line(st)
+        state = st.get("state")
+        # набор кнопок зависит от состояния смены:
+        # none → start; work → break/close; break → back/close
+        btns = []
+        if state == "none":
+            btns.append("start")
+        if state == "work":
+            btns.append("break")
+        if state == "break":
+            btns.append("back")
+        if state in ("work", "break"):
+            btns.append("close")
+        btns.append(None)
+        # yad возвращает номер нажатой кнопки (1..N) кодом возврата
+        cmd_by_index = {i + 1: b for i, b in enumerate(btns)}
+        args = ["yad", "--title=Хранитель — Пульс", "--center",
+                "--text", txt, "--buttons-layout=center"]
+        for i, b in enumerate(btns):
+            args.append(f"--button={labels[b]}:{i + 1}")
+        r = subprocess.run(args, capture_output=True)
+        code = r.returncode
+        # закрыто без кнопки (крестик/ESC) или код вне наших кнопок — выход
+        if code <= 0 or code > len(btns):
+            return 0
+        action = cmd_by_index[code]
+        if action is None:
+            return 0
+        # v1.8.0-ревью: запуск «pulse» по PATH в пользовательской службе
+        # (минимальное окружение) молча не находил команду. Берём
+        # абсолютный путь к этому же скрипту.
+        subprocess.run([sys.executable, os.path.realpath(__file__), action])
+
+
+def main():
+    # диспетчер; без аргумента — статус одной строкой
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    # полный статус демона в JSON — для скриптов и отладки
+    if cmd == "json":
+        print(json.dumps(ask({"cmd": "status"}), ensure_ascii=False, indent=2))
+        return 0
+    # строка для панели xfce4-genmon: это XML — & и < экранируем
+    if cmd == "mon":
+        st = ask({"cmd": "status"})
+        txt = line(st).replace("&", "&amp;").replace("<", "&lt;")
+        print(f"<txt>{txt}</txt>")
+        return 0
+    # команды смены; имена CLI → команды демона (start → start_day)
+    if cmd in ("start", "break", "back", "close"):
+        mapping = {"start": "start_day", "break": "break",
+                   "back": "back", "close": "close_day"}
+        r = ask({"cmd": mapping[cmd]})
+        if r.get("ok"):
+            note = (" (выходной: добровольно, без вердикта)"
+                    if r.get("kind") == "voluntary" else "")
+            print("Хорошо." + note)
+        else:
+            print(r.get("error", "Ошибка"))
+            return 1
+        return 0
+    # бюджет потерь на день; демон применит его только через 24 ч
+    if cmd == "budget":
+        if len(sys.argv) < 3:
+            print(f"Использование: pulse budget ЧИСЛО_МИНУТ (1-{LOSS_BUDGET_MAX_MIN})")
+            return 1
+        r = ask({"cmd": "set_budget", "minutes": sys.argv[2]})
+        print("Принято: вступит в силу через 24 часа." if r.get("ok")
+              else r.get("error", "Ошибка"))
+        return 0 if r.get("ok") else 1
+    # окно с кнопками (yad) — цикл до «Выход»
+    if cmd == "panel":
+        return panel()
+    # Web UI: сервер обычно уже работает службой — открываем браузер
+    # на HRANITEL_UI_URL (по умолчанию 127.0.0.1:8788)
+    if cmd == "ui":
+        import webbrowser
+        url = os.environ.get("HRANITEL_UI_URL", "http://127.0.0.1:8788")
+        print(f"Web UI Хранителя: {url}")
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+        return 0
+    # любая другая команда (и вызов без аргумента) — статус дня
+    print(line(ask({"cmd": "status"})))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

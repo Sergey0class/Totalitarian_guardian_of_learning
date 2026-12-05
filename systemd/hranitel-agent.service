@@ -1,0 +1,19 @@
+# Агент сеанса ученика: следит за фокусом окон (wmctrl/xdotool/
+# xprop), показывает плашку «Это полезное приложение?», шлёт данные
+# Пульсу. Пользовательская служба — стартует при входе ученика
+# (после graphical-session.target).
+# Если упала: journalctl --user -u hranitel-agent -e; проверить
+# графическую сессию (DISPLAY/WSLg) и наличие yad.
+[Unit]
+Description=Хранитель — агент сеанса (проверки присутствия, простой, приветствия)
+After=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/hranitel/core/pulse-agent.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

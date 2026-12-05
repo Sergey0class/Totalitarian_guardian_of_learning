@@ -1,0 +1,23 @@
+# Хранитель — сервер озвучки нотаций (Pocket TTS, русский, CPU).
+# Модель живёт в отдельном venv (/opt/hranitel/tts-venv), чтобы не
+# таскать PyTorch в системный Python демона. Первый старт скачивает
+# модель (~458 МБ) в HF_HOME и занимает несколько минут; дальше
+# генерация быстрее реального времени на CPU.
+[Unit]
+Description=Хранитель — Pocket TTS (озвучка нотаций)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=HF_HOME=/var/cache/hranitel/huggingface
+Environment=HRANITEL_TTS_PORT=8791
+Environment=TOKENIZERS_PARALLELISM=false
+ExecStart=/opt/hranitel/tts-venv/bin/python /opt/hranitel/core/tts_server.py --port 8791
+Restart=always
+RestartSec=10
+# Модель грузится до bind — даём время на первый запуск/скачивание.
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

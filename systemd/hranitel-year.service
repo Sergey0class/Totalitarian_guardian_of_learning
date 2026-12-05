@@ -1,0 +1,12 @@
+# Годовая проверка (oneshot): «hranitel year-check» — границы года,
+# отпуск, снос ОС при обнулении XP и прочие годовые события.
+# Запускается таймером hranitel-year.timer (ежедневно 12:00), не сама.
+# Если упала: journalctl -u hranitel-year -e; повтор вручную:
+# sudo hranitel year-check.
+[Unit]
+Description=Хранитель — годовая проверка
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30min
+ExecStart=/opt/hranitel/bin/hranitel year-check

@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# ============================================================
+#  ХРАНИТЕЛЬ — скорая починка запуска браузера (v1.8.0-r7).
+#  Инцидент 2026-12-02 «Failed to get the path for 1001»:
+#    [FATAL:path_service.cc:264] Failed to get the path for 1001
+#    Trace/breakpoint trap
+#
+#  ПРИЧИНА: 1001 = chrome::DIR_USER_DATA — Chromium-браузер не смог
+#  СОЗДАТЬ каталог профиля ~/.config/yandex-browser, потому что сам
+#  ~/.config ученика создан от root (установщик до r7 делал mkdir от
+#  root в шаге пользовательских служб, а chown касался только
+#  подкаталога systemd). Ученик не может писать в root-own каталог —
+#  браузер падает ОДИНАКОВО из Web UI, ярлыком Пуска (WSLg) и из
+#  терминала.
+#
+#  ПОЧИНКА: вернуть ~/.config и ~/.cache ученику, проверить записью
+#  от его имени. Запуск:
+#     sudo /opt/hranitel/bin/fix-browser
+#     (или скачанный: sudo bash fix-browser)
+#  Можно назвать ученика явно:  sudo fix-browser имя_ученика
+# ============================================================
+# Когда запускать: браузер падает ДО окна с «Failed to get the
+# path for 1001» — из Web UI, ярлыком Пуска (WSLg) и из терминала
+# одинаково. Скрипт ничего не переустанавливает и не трогает данные
+# и расширения — только владение ~/.config и ~/.cache + проба записи.
+# Коды возврата: 1 — не root / ученик или его дом не найдены;
+# 2 — ученик по-прежнему не пишет в ~/.config (пришли вывод целиком).
+set -u
+
+# chown по чужому дому возможен только от root
+if [[ $EUID -ne 0 ]]; then
+  echo "Запусти от root:  sudo $0"
+  exit 1
+fi
+
+# 1) кто ученик: аргумент → конфиг Хранителя → первый /home
+STUDENT="${1:-}"
+if [[ -z "${STUDENT// /}" ]]; then
+  # user= из конфига: tail -1 — последняя строка, если их несколько;
+  # хвост с tr -d срезает из значения пробелы и кавычки обоих видов
+  # (${VAR// /} выше — проверка «пусто ли без пробелов»)
+  STUDENT="$(grep -hE '^[[:space:]]*user[[:space:]]*=' \
+    /etc/hranitel/hranitel.conf 2>/dev/null | tail -1 | cut -d= -f2 \
+    | tr -d ' "'"'"'')"
+fi
+if [[ -z "${STUDENT// /}" ]]; then
+  # конфига нет — первый неслужебный каталог /home (как в установщике)
+  STUDENT="$(ls /home 2>/dev/null | grep -v -e lost+found -e hranitel \
+    | head -1 || true)"
+fi
+if [[ -z "${STUDENT// /}" ]] || ! id "$STUDENT" &>/dev/null; then
+  echo "Не понял, кто ученик. Запусти с именем:  sudo $0 имя_ученика"
+  exit 1
+fi
+# дом берём из passwd — он не всегда /home/имя
+HOME_DIR="$(getent passwd "$STUDENT" | cut -d: -f6)"
+if [[ -z "$HOME_DIR" || ! -d "$HOME_DIR" ]]; then
+  echo "Дом ученика не найден: $HOME_DIR"
+  exit 1
+fi
+
+echo "============================================================"
+echo " Хранитель: починка окружения браузера (инцидент «path 1001»)"
+echo " Ученик: $STUDENT, дом: $HOME_DIR"
+echo "============================================================"
+
+echo "— Состояние ДО починки:"
+# владелец каждого уровня пути: root где-то в середине виден сразу
+for d in "$HOME_DIR" "$HOME_DIR/.config" "$HOME_DIR/.cache" \
+         "$HOME_DIR/.config/yandex-browser"; do
+  if [[ -e "$d" ]]; then
+    stat -c '  %U:%G  %n' "$d" 2>/dev/null || ls -ld "$d"
+  else
+    echo "  (нет)      $d"
+  fi
+done
+# свободное место на разделе дома — просим прислать при неудаче
+df -h "$HOME_DIR" 2>/dev/null | tail -1 | sed 's/^/  /'
+
+# 2) починка: ~/.config мог получиться ФАЙЛОМ (редкий случай) —
+#    отставляем в сторону; обычно это каталог, созданный root
+if [[ -f "$HOME_DIR/.config" && ! -d "$HOME_DIR/.config" ]]; then
+  mv -f "$HOME_DIR/.config" \
+    "$HOME_DIR/.config.был-файлом.$(date +%s)" 2>/dev/null || true
+  echo "— ВНИМАНИЕ: ~/.config был ФАЙЛОМ — отставлен в сторону."
+fi
+mkdir -p "$HOME_DIR/.config" "$HOME_DIR/.cache"
+# -R только на .config — там профиль браузера; .cache и сам дом — точечно
+chown -R "$STUDENT:$STUDENT" "$HOME_DIR/.config"
+chown "$STUDENT:$STUDENT" "$HOME_DIR/.cache" "$HOME_DIR" \
+  2>/dev/null || true
+
+echo "— Состояние ПОСЛЕ:"
+for d in "$HOME_DIR/.config" "$HOME_DIR/.cache"; do
+  stat -c '  %U:%G  %n' "$d" 2>/dev/null || true
+done
+
+# 3) доказательство записью от имени ученика
+# runuser + его HOME: проба именно в сеансе ученика, не от root
+if runuser -u "$STUDENT" -- env HOME="$HOME_DIR" \
+     sh -c 'd="$HOME/.config"; touch "$d/.fix-browser-probe" 2>/dev/null && rm -f "$d/.fix-browser-probe"'; then
+  echo "  ЗАПИСЬ в ~/.config от имени ученика — ОК"
+else
+  echo "  ПРОБЛЕМА осталась: ученик всё ещё не пишет в ~/.config."
+  echo "  Пришли вывод целиком +  ls -ldn $HOME_DIR/.config  и  df -h"
+  exit 2
+fi
+
+# 4) контрольный запуск браузера без создания профиля (--version)
+# --version не открывает окно — сразу видно, падает ли сам бинарник
+YB_BIN=""
+for b in yandex-browser-corporate yandex-browser; do
+  command -v "$b" &>/dev/null && { YB_BIN="$b"; break; }
+done
+if [[ -n "$YB_BIN" ]]; then
+  echo "— Браузер отвечает (версия, окно не открывается):"
+  runuser -u "$STUDENT" -- env HOME="$HOME_DIR" \
+    "$YB_BIN" --version 2>&1 | tail -3 | sed 's/^/  /'
+fi
+
+echo "============================================================"
+echo " ГОТОВО. Открой браузер как обычно:"
+echo "   кнопкой «Открыть браузер» в Web UI (http://127.0.0.1:8788)"
+echo "   или ярлыком в Пуске Windows — окно придёт через WSLg."
+echo " Если всё ещё падает — пришли хвост:"
+echo "   sudo tail -20 /var/log/hranitel/browser.log"
+echo "   hranitel telemetry export   (журнал боевой работы)"
+echo "============================================================"

@@ -1,0 +1,18 @@
+# Web UI и JSON API (панель ученика на 127.0.0.1:8788). Системная
+# служба: стартует после сети и Пульса, Restart=always (задержка 5 с).
+# Если упала: journalctl -u hranitel-ui -e; расширение и запуски
+# браузера живут своей жизнью, но панель и API недоступны.
+[Unit]
+Description=Хранитель — Web UI и API сервер
+After=network.target hranitel-pulse.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/hranitel/core/ui_server.py
+Restart=always
+RestartSec=5
+Environment=HRANITEL_UI_HOST=127.0.0.1
+Environment=HRANITEL_UI_PORT=8788
+
+[Install]
+WantedBy=multi-user.target

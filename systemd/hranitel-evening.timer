@@ -1,0 +1,13 @@
+# Таймер вечернего суда: ежедневно в 23:30 запускает
+# hranitel-evening.service; Persistent=true — прогон догоняется при
+# первом включении, если машина была выключена.
+# Проверка расписания: systemctl list-timers hranitel-evening*.
+[Unit]
+Description=Хранитель — вечерний запуск в 23:30
+
+[Timer]
+OnCalendar=*-*-* 23:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
